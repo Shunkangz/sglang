@@ -54,6 +54,7 @@ ScheduleBatch -> ForwardBatch
 import copy
 import dataclasses
 import logging
+import os
 import re
 import sys
 from array import array
@@ -1369,10 +1370,12 @@ class Req(ReqDllmMixin):
         # and consumed in the decode transfer commit; never plumbed to prefill.
         self.pd_rebootstrap_forced_output_id: Optional[int] = None
         # Override embeds give KV that the token ids alone do not determine.
+        # BENCH HARNESS PATCH (not for upstream): keep fake-bootstrap KV in the
+        # radix cache so a PD prefill node can be benchmarked on prefix hits.
         self.skip_radix_cache_insert = (
             bootstrap_host == FAKE_BOOTSTRAP_HOST
-            or positional_embed_overrides is not None
-        )
+            and os.environ.get("SGLANG_BENCH_FAKE_RADIX_INSERT") != "1"
+        ) or positional_embed_overrides is not None
         # Set when the request's in-flight forward ran on KV that never landed:
         # that forward's output is dropped and the request finishes with it.
         self.discard_output_reason: Optional[FINISH_ABORT] = None
