@@ -52,15 +52,17 @@ def _release_nccl_window_buffer(
 
 def allocate_symmetric_buffer(
     comm: PyNcclCommunicator, nbytes: int
-) -> Tuple[torch.Tensor, bool]:
+) -> Tuple[torch.Tensor, bool, Optional[int]]:
     """Zeroed uint8 tensor over ncclMemAlloc memory registered as a symmetric
-    window on ``comm`` (a collective call), and whether NCCL returned a window.
+    window on ``comm`` (a collective call), whether NCCL returned a window, and
+    the window's multicast VA (None without a window or without NVLS).
 
     Every rank must request the same size and use matching offsets for views.
     This allocation is independent of the shared symmetric memory pool and
     --enable-symm-mem. It is deregistered and freed when the last view dies.
     The returned flag means a symmetric window only on NCCL >= 2.29.2.
     """
+    multicast_ptr = None
     with torch.cuda.device(comm.device):
         ptr = comm.nccl.ncclMemAlloc(nbytes)
         window = comm.register_comm_window_raw(ptr, nbytes)
@@ -76,10 +78,11 @@ def allocate_symmetric_buffer(
             # team is built lazily inside the first CE collective's sync
             # (ncclDevrGetLsaTeamPtrMC) with no barrier after binding, so a
             # fast rank's ready flag can miss a peer and both hang. Build the
-            # team now (the multicast address is not needed) and barrier.
-            # Larger comms, and older NCCL without this API, build the team
-            # during window registration behind a barrier already.
-            comm.nccl.ncclGetLsaMultimemDevicePointer(window, 0)
+            # team now and barrier. Larger comms, and older NCCL without this
+            # API, build the team during window registration behind a barrier
+            # already. The multicast KV-shard gather also uses the returned VA;
+            # only the barrier is the workaround.
+            multicast_ptr = comm.nccl.ncclGetLsaMultimemDevicePointer(window, 0)
             torch.distributed.barrier(group=comm.group)
         owner = _NcclMemOwner(ptr, nbytes)
         release = weakref.finalize(
@@ -89,7 +92,7 @@ def allocate_symmetric_buffer(
         release.atexit = False
         buf = torch.as_tensor(owner)
     buf.zero_()
-    return buf, window is not None
+    return buf, window is not None, multicast_ptr
 
 
 # C++ source for the NCCL allocator plugin
