@@ -581,8 +581,9 @@ class Envs:
     SGLANG_KV_SHARD_GATHER_CHUNK_MB = EnvInt(8)
     # With the multicast transport, stop each rank's gather copies at the next
     # chunk boundary while the forward runs its latency-critical collectives.
-    # Opt-in: a paused gate stalls every stream that shares its hardware queue
-    # (CUDA_DEVICE_MAX_CONNECTIONS), which hangs if a resume is queued behind it.
+    # Opt-in: a paused gate, and a peer's exit-barrier wait on it, stall every
+    # stream sharing their hardware queue (CUDA_DEVICE_MAX_CONNECTIONS), which
+    # hangs if a resume or a bracketed collective is queued behind them.
     SGLANG_ENABLE_KV_SHARD_GATHER_PAUSE = EnvBool(False)
 
     # Attention (aiter, ROCm): route NEXTN spec draft_extend (EAGLE-v2 KV

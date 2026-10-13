@@ -24,12 +24,23 @@ Pause: with ``gated=True`` every data chunk is preceded by a stream wait for
 this rank's local pause word to be 0. ``pause()`` / ``resume()`` write that
 word in the order of any stream (local scope: each rank stops only its own
 copies), so a paused gather stops at the next chunk boundary and resumes
-without being resubmitted. Gates never precede a barrier, so a paused rank
-never blocks a peer's barrier; it only delays its own copies and, through
-them, every rank's exit. A resume must never be ordered behind a wait on the
-paused gather. A parked gate also holds the hardware queue of its stream, so
-work of any stream that shares that queue (CUDA_DEVICE_MAX_CONNECTIONS) stalls
-behind it; a resume queued there never runs.
+without being resubmitted. Gates never precede the entry barrier, but the
+exit signal follows the last gated chunk, so a paused rank holds every peer's
+exit-barrier wait until it resumes. A resume must never be ordered behind a
+wait on the paused gather.
+
+Hang hazard under pause (inferred, not observed): a parked stream wait holds
+the hardware queue of its stream, and later work of every stream mapped to
+that queue (CUDA_DEVICE_MAX_CONNECTIONS) stalls behind it. The forward then
+deadlocks if
+- this rank's resume, or its bracketed collective, shares a queue with one of
+  its parked gates (on the caller's stream or the side stream); or
+- a peer's compute stream shares a queue with that peer's gather stream: the
+  peer's exit-barrier wait, which needs this rank's paused copies, holds back
+  the peer's side of the bracketed collective, and this rank's resume is
+  ordered after that collective.
+Ungated, every barrier waits only on work that every rank submitted earlier,
+so queue sharing costs overlap but cannot deadlock this way.
 
 A stream may evaluate a wait ahead of the copies queued before it, which would
 let several chunks pass their gates before a pause lands. Gated chunks
@@ -392,9 +403,11 @@ def background_gather_paused():
     """Bracket a latency-critical collective issued on the current stream:
     this rank's background gather copies stop for its duration.
 
-    Deadlock-free as long as nothing inside the bracket waits on the paused
-    gather: the resume follows the collective on this rank's own stream, and
-    the collective needs only its peers' compute streams, never their gathers.
+    The resume follows the collective on this rank's own stream, so nothing
+    inside the bracket may wait on the paused gather. The collective needs
+    its peers' compute streams, which stay clear of the paused gather only
+    while no rank's compute stream shares a hardware queue with its own
+    gather streams (see the module docstring).
     """
     gather = _active_gather
     if gather is None or torch.compiler.is_compiling():

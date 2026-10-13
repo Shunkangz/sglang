@@ -1915,7 +1915,21 @@ def _set_envs_and_config(server_args: ServerArgs):
         # details in https://github.com/NVIDIA/nccl-tests/issues/333#issuecomment-3103636985
         if cfg.dcp_size > 1:
             os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "0"
-    os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
+    # At least 8 hardware queues. A larger user value (CUDA allows 32) is kept
+    # so fewer streams share a queue: a parked stream wait, such as a pause
+    # gate or barrier of the KV-shard gather, stalls every stream on its queue.
+    connections = os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "")
+    os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = str(
+        max(8, int(connections)) if connections.isdigit() else 8
+    )
+    # The values every worker process inherits, including the ones set above.
+    logger.info(
+        "Worker process env: NCCL_CUMEM_ENABLE=%s NCCL_NVLS_ENABLE=%s "
+        "CUDA_DEVICE_MAX_CONNECTIONS=%s",
+        os.environ.get("NCCL_CUMEM_ENABLE"),
+        os.environ.get("NCCL_NVLS_ENABLE"),
+        os.environ["CUDA_DEVICE_MAX_CONNECTIONS"],
+    )
 
     if os.environ.get("TRTLLM_ENABLE_PDL", "1") != "0":
         # flashinfer uses this environment variable for various kernels from MoE to quant kernels
