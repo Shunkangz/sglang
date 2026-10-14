@@ -1806,6 +1806,19 @@ def _run_zero_sm_mla(rank, world, port):
         for tensor in slot.tensors.values()
     )
     view = pool._slots[1].tensors["kv"]
+    # ncclCommWindowDeregister creates a CUDA stream, and the driver takes
+    # stream memory in 2 MiB chunks; credit back what that call took.
+    comm = pool.kv_gather_comm
+    deregister = comm.deregister_comm_window
+    taken_by_deregister = []
+
+    def measured_deregister(window):
+        free_before = torch.cuda.mem_get_info()[0]
+        deregister(window)
+        taken = free_before - torch.cuda.mem_get_info()[0]
+        taken_by_deregister.append(max(taken, 0))
+
+    comm.deregister_comm_window = measured_deregister
     torch.cuda.synchronize()
     torch.distributed.barrier()
     free_with_pool = torch.cuda.mem_get_info()[0]
@@ -1813,13 +1826,16 @@ def _run_zero_sm_mla(rank, world, port):
     gc.collect()
     torch.distributed.barrier()
     free_with_view = torch.cuda.mem_get_info()[0]
+    assert not taken_by_deregister, "window deregistered under a live view"
     # A peer's window maps this buffer until that peer deregisters too.
     del view
     gc.collect()
     torch.distributed.barrier()
     free_released = torch.cuda.mem_get_info()[0]
+    assert len(taken_by_deregister) == 1, "window not deregistered"
     assert free_with_view - free_with_pool < scratch_bytes, "freed under a live view"
-    assert free_released - free_with_view >= scratch_bytes, "window buffer leaked"
+    freed = free_released - free_with_view + taken_by_deregister[0]
+    assert freed >= scratch_bytes, "window buffer leaked"
 
 
 def _run_cross_node_mla(rank, world, port):
