@@ -31,10 +31,11 @@ import triton.language as tl
 from sglang.srt.distributed.device_communicators.pass_q_comm import (
     PassQCommunicator,
 )
-from sglang.srt.layers.attention.qsa.sparse_attn import _get_best_config
 
 # Payload row: compressed block ids, then the query position and request row.
 _PAYLOAD_EXTRA = 2
+# (BLOCK_N, num_warps, num_stages) of the resolved sparse attention.
+_PASS_Q_ATTN_CONFIG = (32, 4, 3)
 
 
 def pass_q_enabled() -> bool:
@@ -70,6 +71,7 @@ def _pass_q_resolve_kernel(
     RANK: tl.constexpr,
     SHARDS: tl.constexpr,
     PAGE: tl.constexpr,
+    SINGLE_SOURCE: tl.constexpr,
 ):
     """Expand one gathered row's selection exactly as
     ``triton_expand_qsa_block_indices`` does and keep the tokens whose page
@@ -106,7 +108,10 @@ def _pass_q_resolve_kernel(
     mine = valid & ((slot % (SHARDS * PAGE)) // PAGE == RANK)
     local_row = (slot // (SHARDS * PAGE)) * PAGE + slot % PAGE
     new_row = first_new + token - prefix
-    resolved = tl.where(token < prefix, local_row, -new_row - 1).to(tl.int32)
+    if SINGLE_SOURCE:
+        resolved = local_row.to(tl.int32)
+    else:
+        resolved = tl.where(token < prefix, local_row, -new_row - 1).to(tl.int32)
     mine_i = mine.to(tl.int32)
     position = tl.cumsum(mine_i, 0) - 1
     tl.store(phys + row * WIDTH + position, resolved, mask=mine)
@@ -143,6 +148,7 @@ def _pass_q_sparse_attn_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    TWO_SOURCES: tl.constexpr,
 ):
     """``_sparse_gqa_chunk_prefill`` over a resolved token list of
     ``counts[row]`` entries from two sources, also writing the base-e LSE.
@@ -173,29 +179,41 @@ def _pass_q_sparse_attn_kernel(
         current = start + offs_n
         valid = current < count
         entry = tl.load(idx_row + current, mask=valid, other=0).to(tl.int64)
-        is_new = entry < 0
-        pool_row = tl.where(is_new, 0, entry)
-        new_row = tl.where(is_new, -entry - 1, 0)
-        from_pool = valid & ~is_new
-        from_new = valid & is_new
-        keys = tl.load(
-            kp_base + pool_row[None, :] * skp_n + offs_d[:, None],
-            mask=from_pool[None, :],
-            other=0.0,
-        ).to(q_values.dtype) + tl.load(
-            kn_base + new_row[None, :] * skn_n + offs_d[:, None],
-            mask=from_new[None, :],
-            other=0.0,
-        ).to(q_values.dtype)
-        values = tl.load(
-            vp_base + pool_row[:, None] * svp_n + offs_d[None, :],
-            mask=from_pool[:, None],
-            other=0.0,
-        ).to(q_values.dtype) + tl.load(
-            vn_base + new_row[:, None] * svn_n + offs_d[None, :],
-            mask=from_new[:, None],
-            other=0.0,
-        ).to(q_values.dtype)
+        if TWO_SOURCES:
+            is_new = entry < 0
+            pool_row = tl.where(is_new, 0, entry)
+            new_row = tl.where(is_new, -entry - 1, 0)
+            from_pool = valid & ~is_new
+            from_new = valid & is_new
+            keys = tl.load(
+                kp_base + pool_row[None, :] * skp_n + offs_d[:, None],
+                mask=from_pool[None, :],
+                other=0.0,
+            ).to(q_values.dtype) + tl.load(
+                kn_base + new_row[None, :] * skn_n + offs_d[:, None],
+                mask=from_new[None, :],
+                other=0.0,
+            ).to(q_values.dtype)
+            values = tl.load(
+                vp_base + pool_row[:, None] * svp_n + offs_d[None, :],
+                mask=from_pool[:, None],
+                other=0.0,
+            ).to(q_values.dtype) + tl.load(
+                vn_base + new_row[:, None] * svn_n + offs_d[None, :],
+                mask=from_new[:, None],
+                other=0.0,
+            ).to(q_values.dtype)
+        else:
+            keys = tl.load(
+                kp_base + entry[None, :] * skp_n + offs_d[:, None],
+                mask=valid[None, :],
+                other=0.0,
+            ).to(q_values.dtype)
+            values = tl.load(
+                vp_base + entry[:, None] * svp_n + offs_d[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            ).to(q_values.dtype)
         scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
         next_max = tl.maximum(max_value, tl.max(scores, 1))
         alpha = tl.math.exp2(max_value - next_max)
@@ -239,6 +257,7 @@ def pass_q_resolve(
     block_topk: int,
     compress_ratio: int,
     token_topk: int,
+    single_source: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     rows = payload.shape[0]
     width = token_topk + compress_ratio - 1
@@ -263,6 +282,7 @@ def pass_q_resolve(
             RANK=rank,
             SHARDS=shards,
             PAGE=page_size,
+            SINGLE_SOURCE=single_source,
             num_warps=8,
         )
     return phys, counts
@@ -281,17 +301,23 @@ def pass_q_sparse_attention(
     lse: torch.Tensor,
 ) -> None:
     """``out [rows, H, D]`` and fp32 ``lse [H, >= rows]`` of every row of
-    ``q`` over its resolved tokens."""
+    ``q`` over its resolved tokens. ``k_new is None``: every entry is a row of
+    ``k_pool``/``v_pool``."""
     rows, num_q_heads, head_dim = q.shape
     num_kv_heads = k_pool.shape[1]
     group_size = num_q_heads // num_kv_heads
     if rows == 0:
         return
+    two_sources = k_new is not None
+    if not two_sources:
+        k_new, v_new = k_pool, v_pool
     for tensor in (q, k_pool, v_pool, k_new, v_new, out):
         assert tensor.stride(-1) == 1, tensor.stride()
     assert lse.stride(-1) == 1
-    # The chunk-prefill kernel's config for the same row count.
-    block_n, warps, stages = _get_best_config(rows)
+    # One tile config for every arm: the best common one of a sweep on B200 at
+    # B=32 x (128K + 1K) (in-place 8192 rows: 4.48 ms; pass-Q 32768 rows: 4.52 ms;
+    # _get_best_config's (16, 1, 2): 6.31 / 5.89 ms).
+    block_n, warps, stages = _PASS_Q_ATTN_CONFIG
     _pass_q_sparse_attn_kernel[(rows, num_kv_heads)](
         q,
         k_pool,
@@ -321,6 +347,7 @@ def pass_q_sparse_attention(
         BLOCK_M=max(16, triton.next_power_of_2(group_size)),
         BLOCK_N=block_n,
         HEAD_DIM=head_dim,
+        TWO_SOURCES=two_sources,
         num_warps=warps,
         num_stages=stages,
     )
@@ -445,6 +472,7 @@ class QSAPassQ:
         block_topk: int,
         compress_ratio: int,
         token_topk: int,
+        new_tokens_stored: bool = True,
     ) -> torch.Tensor:
         """Attention output of this rank's ``q [rows[rank], H, D]`` rows."""
         fwd = self.forward
@@ -482,10 +510,15 @@ class QSAPassQ:
             block_topk=block_topk,
             compress_ratio=compress_ratio,
             token_topk=token_topk,
+            single_source=new_tokens_stored,
         )
         heads, head_dim = q.shape[1], q.shape[2]
         o_send = q.new_empty((total, heads, head_dim))
         lse_send = torch.empty((heads, total), dtype=torch.float32, device=q.device)
+        if new_tokens_stored:
+            # This rank's pages of the new tokens are in its pool (owner-filtered
+            # write), so every resolved entry is a pool row.
+            k_new = v_new = None
         pass_q_sparse_attention(
             q_all, k_pool, v_pool, k_new, v_new, phys, counts, scale, o_send, lse_send
         )
@@ -511,6 +544,7 @@ class QSAPassQ:
         block_topk: int,
         compress_ratio: int,
         token_topk: int,
+        new_tokens_stored: bool = True,
     ) -> torch.Tensor:
         """In-place arm: this rank's rows over all their selected tokens,
         prefix rows read where ``slot_table`` points (pool or scratch)."""
@@ -536,11 +570,15 @@ class QSAPassQ:
             block_topk=block_topk,
             compress_ratio=compress_ratio,
             token_topk=token_topk,
+            single_source=new_tokens_stored,
         )
         out = torch.empty_like(q)
         lse = torch.empty(
             (q.shape[1], q.shape[0]), dtype=torch.float32, device=q.device
         )
+        if new_tokens_stored:
+            # The new tokens were written where slot_table points (pool or scratch).
+            k_new = v_new = None
         pass_q_sparse_attention(
             q, k_src, v_src, k_new, v_new, phys, counts, scale, out, lse
         )

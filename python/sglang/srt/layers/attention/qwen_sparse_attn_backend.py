@@ -1736,11 +1736,11 @@ class QwenSparseAttnBackend(AttentionBackend):
         if self._pass_q is not None and self._pass_q.forward is not None:
             if self._pass_q.inplace:
                 output = self._forward_extend_cp_inplace(
-                    q, indices, k_full, v_full, layer, metadata
+                    q, indices, k_full, v_full, layer, metadata, save_kv_cache
                 )
             else:
                 output = self._forward_extend_cp_pass_q(
-                    q, indices, k_full, v_full, layer, metadata
+                    q, indices, k_full, v_full, layer, metadata, save_kv_cache
                 )
             if pending is not None:
                 get_stream("qsa_cp_kv").wait_stream(torch.cuda.current_stream())
@@ -1806,7 +1806,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         return self._pad_extend_output(output, num_output_rows)
 
     def _forward_extend_cp_pass_q(
-        self, q, indices, k_full, v_full, layer, metadata
+        self, q, indices, k_full, v_full, layer, metadata, save_kv_cache
     ) -> torch.Tensor:
         """BENCH: pass-Q attention of this rank's rows; the prefix stays on
         its owners (``begin_shard_extend`` planned no gather, so the getters
@@ -1829,10 +1829,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             block_topk=self.qsa_profile.block_topk,
             compress_ratio=self.compress_ratio,
             token_topk=self.qsa_profile.budget,
+            new_tokens_stored=save_kv_cache,
         )
 
     def _forward_extend_cp_inplace(
-        self, q, indices, k_full, v_full, layer, metadata
+        self, q, indices, k_full, v_full, layer, metadata, save_kv_cache
     ) -> torch.Tensor:
         """BENCH: the in-place control arm (no prefix pack): the pool, or the
         KV-shard scratch the prefix was gathered into."""
@@ -1853,6 +1854,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             block_topk=self.qsa_profile.block_topk,
             compress_ratio=self.compress_ratio,
             token_topk=self.qsa_profile.budget,
+            new_tokens_stored=save_kv_cache,
         )
 
     @staticmethod
