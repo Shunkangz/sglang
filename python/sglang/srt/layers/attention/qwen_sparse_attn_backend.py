@@ -861,9 +861,7 @@ class QwenSparseAttnBackend(AttentionBackend):
     @staticmethod
     def _uses_pass_q(forward_batch) -> bool:
         """BENCH: pass-Q replaces the prefix gather of CP extends with a prefix."""
-        mode = forward_batch.forward_mode
-        if not mode.is_extend() or mode.is_draft_extend() or mode.is_target_verify():
-            return False
+        # is_cp_active admits only context-parallel extends.
         if getattr(forward_batch, "attn_cp_metadata", None) is None:
             return False
         if not is_cp_active(forward_batch):
