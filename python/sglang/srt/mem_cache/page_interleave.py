@@ -32,6 +32,7 @@ therefore can be striped without extra compute-time communication:
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import msgspec
@@ -170,11 +171,19 @@ def make_page_shard_spec(kvc: KVCacheConfigurator) -> Optional[PageShardSpec]:
 
     page_size = kvc.page_size
     granule = shard_size * page_size
+    # BENCH HARNESS PATCH (not for upstream): a batch of B long cached prefixes
+    # needs B contexts of prefix scratch to run as one forward.
+    prefix_contexts = int(
+        os.environ.get(
+            "SGLANG_BENCH_KV_SHARD_SCRATCH_PREFIX_CONTEXTS",
+            _KV_SHARD_SCRATCH_PREFIX_CONTEXTS,
+        )
+    )
     return PageShardSpec(
         shard_rank=shard_rank,
         shard_size=shard_size,
         page_size=page_size,
-        max_prefix_tokens=_KV_SHARD_SCRATCH_PREFIX_CONTEXTS
+        max_prefix_tokens=prefix_contexts
         * ceil_align(kvc.model_config.context_len, granule),
         # chunked_prefill_size is the TOTAL new-token budget for the batch.
         chunk_tokens=ceil_align(get_schedule().chunked_prefill_size, page_size),
