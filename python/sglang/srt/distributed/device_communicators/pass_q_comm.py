@@ -186,6 +186,34 @@ def _num_blocks(numel: int) -> int:
     return min(_MAX_BLOCKS_PER_PEER, max(1, triton.cdiv(numel, _BLOCK)))
 
 
+def _buffer_layout(
+    *,
+    world_size: int,
+    max_total_rows: int,
+    max_home_rows: int,
+    num_heads: int,
+    head_dim: int,
+    v_head_dim: int,
+    q_dtype: torch.dtype = torch.bfloat16,
+    o_dtype: torch.dtype = torch.bfloat16,
+    extra_slots: int = 1,
+):
+    """``(regions, byte offsets, total bytes)`` of the symmetric allocation;
+    each region is a ``(shape, dtype)`` of ``q_all``, ``o_recv``, ``lse_recv``."""
+    num_slots = world_size + extra_slots
+    regions = (
+        ((max_total_rows, num_heads, head_dim), q_dtype),
+        ((num_slots, max_home_rows, num_heads, v_head_dim), o_dtype),
+        ((num_slots, num_heads, max_home_rows), torch.float32),
+    )
+    offsets, nbytes = [], 0
+    for shape, dtype in regions:
+        assert math.prod(shape) < 2**31, f"{shape} needs 64-bit indexing"
+        offsets.append(nbytes)
+        nbytes += triton.cdiv(math.prod(shape) * dtype.itemsize, _ALIGN) * _ALIGN
+    return regions, offsets, nbytes
+
+
 class PassQCommunicator:
     """Pass-Q all-gather of query rows and exchange of partial outputs.
 
@@ -223,17 +251,17 @@ class PassQCommunicator:
         self.v_head_dim = v_head_dim
         device = device or torch.device("cuda", torch.cuda.current_device())
 
-        num_slots = self.world_size + extra_slots
-        regions = (
-            ((max_total_rows, num_heads, head_dim), q_dtype),
-            ((num_slots, max_home_rows, num_heads, v_head_dim), o_dtype),
-            ((num_slots, num_heads, max_home_rows), torch.float32),
+        regions, offsets, nbytes = _buffer_layout(
+            world_size=self.world_size,
+            max_total_rows=max_total_rows,
+            max_home_rows=max_home_rows,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            v_head_dim=v_head_dim,
+            q_dtype=q_dtype,
+            o_dtype=o_dtype,
+            extra_slots=extra_slots,
         )
-        offsets, nbytes = [], 0
-        for shape, dtype in regions:
-            assert math.prod(shape) < 2**31, f"{shape} needs 64-bit indexing"
-            offsets.append(nbytes)
-            nbytes += triton.cdiv(math.prod(shape) * dtype.itemsize, _ALIGN) * _ALIGN
 
         pad_bytes = _NUM_SIGNAL_ROWS * self.world_size * 4
         symm_mem.set_signal_pad_size(max(symm_mem.get_signal_pad_size(), pad_bytes))
@@ -269,6 +297,18 @@ class PassQCommunicator:
         self._peers = [
             (self.rank + i) % self.world_size for i in range(1, self.world_size)
         ]
+
+    @staticmethod
+    def buffer_bytes(*, world_size: int, **sizes) -> int:
+        """Bytes of the symmetric allocation that a communicator constructed
+        with the keyword arguments ``sizes`` over ``world_size`` ranks makes."""
+        return _buffer_layout(world_size=world_size, **sizes)[2]
+
+    def local_slot(self, slot: int, rows: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """``[rows, H, Dv]`` and fp32 ``[H, rows]`` views of receive slot
+        ``slot``, for a partial the caller computes itself: slot ``rank`` or an
+        extra slot. The LSE view has FlashAttention's varlen layout."""
+        return self.o_recv[slot, :rows], self.lse_recv[slot, :, :rows]
 
     def all_gather_rows(
         self, q_local: torch.Tensor, rows: Sequence[int], transport: str = "sm"
