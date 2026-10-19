@@ -881,7 +881,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         if self._pass_q.inplace:
             rows = [num_local]
         else:
-            rows = [int(n) for n in meta.per_rank_actual_token]
+            # Real rows per rank; per_rank_actual_token is padded to the longest
+            # rank once layers/cp/padding.py equalizes the ranks.
+            per_rank = meta.per_rank_logical_token or meta.per_rank_actual_token
+            rows = [int(n) for n in per_rank]
         assert rows[self._pass_q.rank] == num_local, (rows, num_local)
         self._pass_q.begin_forward(
             rows=rows,
