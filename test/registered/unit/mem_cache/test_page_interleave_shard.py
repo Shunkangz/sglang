@@ -1492,8 +1492,13 @@ class TestShardedPoolFootprint(CustomTestCase):
             cpu_group=None,
             device="cpu",
         )
-        with unittest.mock.patch(
-            "sglang.srt.mem_cache.page_interleave_pool.PyNcclCommunicator"
+        # CPU pools over a fake group: no symmetric window, even when CUDA is
+        # visible (the zero-SM gate checks the platform, not the pool device).
+        with (
+            unittest.mock.patch(
+                "sglang.srt.mem_cache.page_interleave_pool.PyNcclCommunicator"
+            ),
+            envs.SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER.override(False),
         ):
             return PageInterleaveMLATokenToKVPool(
                 self.PAGES_PER_RANK * PS,
