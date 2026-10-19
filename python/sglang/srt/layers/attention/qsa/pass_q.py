@@ -41,6 +41,12 @@ def pass_q_enabled() -> bool:
     return os.environ.get("SGLANG_BENCH_KV_SHARD_PASS_Q", "0") == "1"
 
 
+def inplace_enabled() -> bool:
+    """The in-place control arm: no pack; the same resolve + attention kernels
+    over every selected token of this rank's rows, from the pool or scratch."""
+    return os.environ.get("SGLANG_BENCH_QSA_INPLACE", "0") == "1"
+
+
 def pass_q_transport() -> str:
     return os.environ.get("SGLANG_BENCH_KV_SHARD_PASS_Q_TRANSPORT", "sm")
 
@@ -349,11 +355,16 @@ class QSAPassQ:
     """Per-backend pass-Q state: the communicators (built at the first pass-Q
     layer, collectively) and the per-forward tables."""
 
-    def __init__(self, *, rank: int, shards: int, page_size: int, group):
+    def __init__(
+        self, *, rank: int, shards: int, page_size: int, group, inplace: bool = False
+    ):
         self.rank = rank
         self.shards = shards
         self.page_size = page_size
         self.group = group
+        # In-place control arm: rank 0 of a one-shard "group", so the resolve
+        # keeps every selected token and maps a slot to itself.
+        self.inplace = inplace
         self.transport = pass_q_transport()
         self.q_comm: Optional[PassQCommunicator] = None
         self.payload_comm: Optional[PassQCommunicator] = None
@@ -486,10 +497,60 @@ class QSAPassQ:
         )
         return self.q_comm.merge(o_recv, lse_recv)
 
+    def attend_local(
+        self,
+        q: torch.Tensor,
+        indices: torch.Tensor,
+        k_src: torch.Tensor,
+        v_src: torch.Tensor,
+        k_new: torch.Tensor,
+        v_new: torch.Tensor,
+        slot_table: torch.Tensor,
+        *,
+        scale: float,
+        block_topk: int,
+        compress_ratio: int,
+        token_topk: int,
+    ) -> torch.Tensor:
+        """In-place arm: this rank's rows over all their selected tokens,
+        prefix rows read where ``slot_table`` points (pool or scratch)."""
+        assert self.inplace and self.shards == 1
+        fwd = self.forward
+        payload = fwd["payload"]
+        encode_selection(
+            indices,
+            fwd["query_positions"],
+            payload,
+            compress_ratio=compress_ratio,
+            token_topk=token_topk,
+        )
+        phys, counts = pass_q_resolve(
+            payload,
+            slot_table,
+            fwd["prefix_lens"],
+            fwd["seq_lens"],
+            fwd["new_base"],
+            rank=0,
+            shards=1,
+            page_size=self.page_size,
+            block_topk=block_topk,
+            compress_ratio=compress_ratio,
+            token_topk=token_topk,
+        )
+        out = torch.empty_like(q)
+        lse = torch.empty(
+            (q.shape[1], q.shape[0]), dtype=torch.float32, device=q.device
+        )
+        pass_q_sparse_attention(
+            q, k_src, v_src, k_new, v_new, phys, counts, scale, out, lse
+        )
+        return out
+
 
 __all__ = [
     "QSAPassQ",
     "encode_selection",
+    "inplace_enabled",
     "pass_q_enabled",
     "pass_q_resolve",
     "pass_q_sparse_attention",
