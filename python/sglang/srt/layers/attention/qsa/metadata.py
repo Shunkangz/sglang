@@ -124,6 +124,15 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
             raise ValueError("QSA top-k transform requires row_starts and row_ends")
         return qsa_fast_topk(logits, row_starts, row_ends, topk=self.block_topk)
 
+    def prefill_max_row_keys(self) -> Optional[int]:
+        """Longest request's compressed-block count, from host lengths: the width
+        of request-relative prefill logits. None when only device lengths exist
+        (reading them would sync the host)."""
+        lengths = self.prefill_sequence_lengths_cpu
+        if not lengths:
+            return None
+        return max(int(length) // self.compress_ratio for length in lengths)
+
     def get_prefill_mqa_inputs(
         self,
         layer_id: int,
