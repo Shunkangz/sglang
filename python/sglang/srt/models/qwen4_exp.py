@@ -2650,3 +2650,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
 
 EntryClass = [Qwen4ExpForConditionalGeneration]
+
+# BENCH HARNESS PATCH (not for upstream): named NVTX ranges for prefill profiling.
+if __import__("os").environ.get("SGLANG_BENCH_NVTX_LAYERS") == "1":
+    from sglang.srt.utils.bench_nvtx import install as _install_bench_nvtx
+
+    _install_bench_nvtx(__import__("sys").modules[__name__])
