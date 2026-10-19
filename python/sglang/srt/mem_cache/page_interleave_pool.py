@@ -455,13 +455,27 @@ class PageInterleaveKVPoolMixin:
         req_pool_indices: torch.Tensor,
         prefix_lens_cpu: List[int],
         seq_lens_cpu: List[int],
+        gather: bool = True,
     ) -> None:
         """Capture the batch's gather plan and kick the first layer's gather.
 
         Called once per scheduled extend batch, at attention-metadata build
         time (after ``req_to_token`` holds the batch's allocation). All inputs
         are mirrored across ranks, so every rank derives the identical plan.
+
+        ``gather=False`` (BENCH: the pass-Q arm) plans nothing: the getters
+        return this rank's pool and writes keep only the owner filter.
         """
+        if not gather:
+            self._epoch += 1
+            self._block_pages = 0
+            self._shard_extend_active = False
+            self._translate_cache.clear()
+            self._send_pages = None
+            self._send_rows = None
+            if self._pausable_gather is not None:
+                set_active_pausable_gather(None)
+            return
         spec = self.shard_spec
         ps, shard_size = spec.page_size, spec.shard_size
 

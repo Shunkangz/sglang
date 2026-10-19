@@ -48,8 +48,11 @@ def prepare_kv_shard_forward(
     pool: PageInterleaveKVPoolMixin,
     req_to_token: torch.Tensor,
     forward_batch: ForwardBatch,
+    gather: bool = True,
 ) -> bool:
-    """Update the pool's gather plan and report whether this is an extend."""
+    """Update the pool's gather plan and report whether this is an extend.
+
+    ``gather=False`` (BENCH: the pass-Q arm) skips the prefix plan and gather."""
     if not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed():
         pool.end_shard_extend()
         return False
@@ -67,5 +70,6 @@ def prepare_kv_shard_forward(
         req_pool_indices,
         prefix_lens,
         seq_lens,
+        gather=gather,
     )
     return True
