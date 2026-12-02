@@ -24,7 +24,7 @@ RESTART_STAGES = frozenset(
 FORWARD_STAGES = frozenset({"backends", "graphs", "fwd"})
 ACTIONS = {
     SWAP: "swap the code objects; no state was built from this code",
-    RUNTIME: "swap the code objects, flush KV",
+    RUNTIME: "swap the code objects, flush KV, enter the event loop again",
     FORWARD: "swap the code objects, release all graphs, re-run {stages}, flush KV",
     RESTART: "restart the rank processes from the new tree; "
     "weights are reused when the weight cache is on",
@@ -77,12 +77,28 @@ def _ran(records: List[dict], key: str) -> Tuple[Dict[str, list], list]:
     return stages, others
 
 
+def stale(records: List[dict]) -> List[str]:
+    """Why the stage table does not describe the recorded engine, if it does
+    not. A rank that serves has opened every stage of the table; a stage it
+    never opened means the code that stage stood for ran under another one."""
+    ranks = [r for r in records if r.get("kind") == "rank"]
+    reasons = [
+        f"pid {r.get('pid')}: {', '.join(r['missing'])} never opened"
+        for r in ranks
+        if r.get("missing")
+    ]
+    if records and not ranks:
+        reasons.append("no record is from a rank: init_model_worker never ran")
+    return reasons
+
+
 def plan(
     changes: Iterable[Tuple[str, Optional[str], Optional[str]]], records: List[dict]
 ):
     """`changes`: (path under the sglang package, old source, new source).
     `records`: what `recorder.load_records` returns, one per process."""
     functions, refused, unknown = [], [], []
+    why_stale = stale(records)
     complete = bool(records) and all(r.get("complete") for r in records)
     for path, old_src, new_src in changes:
         diff = differ.diff_source(old_src, new_src)
@@ -120,6 +136,11 @@ def plan(
     if refused or unknown:
         # A structural edit, or a function no record can speak for.
         levels.append(RESTART)
+    if why_stale:
+        # No stage of a stale table can be trusted to be lighter than a restart.
+        # Without the weights stage, code that loaded weights sits in another.
+        no_weights = any("weights" in r.get("missing", []) for r in records)
+        levels.append(WEIGHT if no_weights else RESTART)
     level = max(levels, key=LEVELS.index) if levels else SWAP
     rerun: List[str] = []
     if level == FORWARD:
@@ -132,6 +153,7 @@ def plan(
         "functions": functions,
         "refused": refused,
         "unknown": unknown,
+        "stale": why_stale,
     }
 
 
@@ -142,6 +164,8 @@ def format_plan(result: dict, why: bool = False) -> str:
         lines.append(f"differ  refused: {reason}")
     for key in result["unknown"]:
         lines.append(f"record  no entry for {key}, and the records are partial")
+    for reason in result.get("stale", []):
+        lines.append(f"record  stage table out of date ({reason}): at least a restart")
     for f in result["functions"]:
         where = ", ".join(f["stages"]) or "no stage: it never ran in a rank"
         if f["other_processes"]:

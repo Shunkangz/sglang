@@ -129,7 +129,7 @@ class _Engine:
 
     count = 0
 
-    def __init__(self, record=True):
+    def __init__(self, record=True, markers=MARKERS):
         self.dir = tempfile.TemporaryDirectory()
         self.path = os.path.join(self.dir.name, "engine.py")
         with open(self.path, "w") as f:
@@ -142,7 +142,7 @@ class _Engine:
         if record:
             self.recorder = StageRecorder(
                 self.dir.name,
-                markers=MARKERS,
+                markers=markers,
                 worker_marker=("engine.py", "Sched.init_worker"),
                 forward_marker=("engine.py", "forward"),
                 exclude=(),
@@ -304,6 +304,42 @@ class TestRecorderAndPlan(unittest.TestCase):
         self.assertEqual(result["level"], plan.WEIGHT)
         result = self.plan("def policy(x):", "def policy(x, y=0):")
         self.assertEqual(result["level"], plan.RESTART)
+
+    def test_a_rank_opens_every_stage_of_the_table(self):
+        self.assertEqual(
+            self.record["opened"], ["post_capture", "weights", "graphs", "serve"]
+        )
+        self.assertEqual(self.record["missing"], [])
+        self.assertEqual(self.plan("return shared(x)", "return 1")["stale"], [])
+
+    def test_a_stale_table_fails_closed(self):
+        # The engine renamed a marker and the table did not follow: the stage
+        # never opens, and what ran in it is filed under the enclosing stage.
+        def renamed(stage, name):
+            markers = {k: v for k, v in MARKERS.items() if v != stage}
+            markers[("engine.py", name)] = stage
+            engine = _Engine(markers=markers)
+            self.addCleanup(engine.close)
+            return engine
+
+        engine = renamed("graphs", "capture_all")
+        record = engine.recorder.dump()
+        self.assertEqual(record["missing"], ["graphs"])
+        self.assertEqual(engine.stages("capture"), {"post_capture"})
+        # A Runtime edit with a table that matches; now a warm restart.
+        result = self.plan("return shared(x)", "return shared(x) + 1", [record])
+        self.assertEqual(result["level"], plan.RESTART)
+        self.assertEqual(result["stale"], [f"pid {record['pid']}: graphs never opened"])
+        # Without the weights stage, any stage may hold weight-loading code.
+        record = renamed("weights", "load_all").recorder.dump()
+        result = self.plan("return shared(x)", "return shared(x) + 1", [record])
+        self.assertEqual(result["level"], plan.WEIGHT)
+        # The rank marker itself: no process becomes a rank.
+        other = dict(self.record, kind="other")
+        result = self.plan("return shared(x)", "return shared(x) + 1", [other])
+        self.assertEqual(
+            result["stale"], ["no record is from a rank: init_model_worker never ran"]
+        )
 
     def test_other_processes_and_partial_records(self):
         other = dict(self.record, kind="other")

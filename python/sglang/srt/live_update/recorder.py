@@ -22,20 +22,32 @@ from typing import Dict, List, Optional, Tuple
 SCHED = "srt/managers/scheduler.py"
 LOADER = "srt/model_loader/loader.py"
 RUNNER = "srt/model_executor/model_runner.py"
+EXPERT_PACK_LOADER = "srt/model_loader/expert_pack_loader.py"
+IPC_LOADER = "srt/weight_cache/ipc_loader.py"
 
 # Marker function -> the stage that is open while it runs. `*` is any class.
+# table_check.py compares these rows with the source; run it with
+# `python -m sglang.srt.live_update verify` after the scheduler changes.
 STAGE_MARKERS = {
     (SCHED, "Scheduler.init_tp_model_worker"): "load_other",
     (LOADER, "_initialize_model"): "construct",
+    # The whole load_model call of every loader, the bracket the weight-cache
+    # daemon uses. Several loaders never call load_weights_and_postprocess.
+    (LOADER, "*.load_model"): "weights",
+    (EXPERT_PACK_LOADER, "ExpertPackModelLoader.load_model"): "weights",
+    (IPC_LOADER, "WeightCacheModelLoader.load_model"): "weights",
     (LOADER, "*.load_weights_and_postprocess"): "weights",
     (SCHED, "Scheduler.init_memory_pools"): "pools",
     (SCHED, "Scheduler.init_all_attention_backends"): "backends",
     (SCHED, "Scheduler.init_all_cuda_graphs"): "graphs",
     (SCHED, "Scheduler.init_model_worker"): "post_capture",
-    (SCHED, "Scheduler.run_event_loop"): "serve",
+    # The function the event-loop supervisor enters again. What run_event_loop
+    # does before calling it runs once, so it stays under sched_init.
+    (SCHED, "_dispatch_event_loop_once"): "serve",
 }
 # Outside every marker the stage is `boot` until this function returns, then
-# `sched_init`. A process that runs it is a rank.
+# `sched_init`. A process that runs it is a rank, and a rank must open every
+# stage of STAGE_MARKERS before it serves: `StageRecorder.missing`.
 WORKER_MARKER = (SCHED, "Scheduler.init_model_worker")
 # While this runs on a thread of a serving rank, what that thread calls is `fwd`.
 FORWARD_MARKER = (RUNNER, "ModelRunner.forward")
@@ -80,6 +92,9 @@ class StageRecorder:
         self.exclude = exclude
         self.functions: Dict[str, Dict[str, List[str]]] = {}
         """`<file>::<qualname>` -> {stage: the first chain of callers seen}."""
+        self.expected = [s for s in STAGES if s in set(self.markers.values())]
+        self.opened: List[str] = []
+        """Marker stages in the order they first opened."""
         self.stack: List[str] = ["boot"]
         self.kind = "other"
         self.forwards = 0
@@ -151,6 +166,8 @@ class StageRecorder:
         elif stage is not None:
             if pair == self.worker_marker:
                 self.kind = "rank"
+            if stage not in self.opened:
+                self.opened.append(stage)
             self.stack.append(stage)
             if stage == "serve":
                 # The event loop never returns. Unwind events are not needed
@@ -224,6 +241,14 @@ class StageRecorder:
 
     # -------------------------------------------------------------- output
 
+    def missing(self) -> List[str]:
+        """Stages this rank has not opened. Until it serves, that is the rest of
+        startup. Once it serves, a stage still missing means a marker no longer
+        names the code that runs, and the planner stops trusting the record."""
+        if self.kind != "rank":
+            return []
+        return [s for s in self.expected if s not in self.opened]
+
     def dump(self) -> dict:
         functions = {k: dict(v) for k, v in dict(self.functions).items()}
         return {
@@ -233,6 +258,8 @@ class StageRecorder:
             "kind": self.kind,
             "complete": True,
             "stage": self.stack[-1],
+            "opened": list(self.opened),
+            "missing": self.missing(),
             "forwards": self.forwards,
             "functions": functions,
         }

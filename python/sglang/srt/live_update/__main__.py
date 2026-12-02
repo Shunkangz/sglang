@@ -1,6 +1,7 @@
 """Command line of the draft: `python -m sglang.srt.live_update <command>`.
 
 stages                      the marker function of each stage
+verify                      whether the stage table still matches the source
 summary RECORD...           what each recorded process ran, by stage and level
 check --record RECORD [FILE...]   the level of the edits in the working tree
 """
@@ -12,7 +13,7 @@ import subprocess
 import sys
 from collections import Counter
 
-from sglang.srt.live_update import plan, recorder
+from sglang.srt.live_update import plan, recorder, table_check
 
 PACKAGE = "python/sglang/"
 
@@ -50,7 +51,23 @@ def cmd_stages(args) -> None:
     path, qualname = recorder.FORWARD_MARKER
     print(f"{'fwd':13s} on a thread inside {qualname}, while serving  ({path})")
     print("boot          outside every marker, until init_model_worker returns")
-    print("sched_init    outside every marker, after init_model_worker returns")
+    print(
+        "sched_init    outside every marker, after init_model_worker returns, "
+        "including run_event_loop until it dispatches"
+    )
+
+
+def cmd_verify(args) -> None:
+    problems = table_check.check(table_check.package_root())
+    for problem in problems:
+        print(f"stale   {problem}")
+    if problems:
+        sys.exit(1)
+    steps = sum(map(len, table_check.REVIEWED_STEPS.values()))
+    print(
+        f"the stage table matches the source: {len(recorder.STAGE_MARKERS)} rows, "
+        f"{steps} reviewed steps, every model loader opens the weights stage"
+    )
 
 
 def cmd_summary(args) -> None:
@@ -88,6 +105,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m sglang.srt.live_update")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("stages", help="the marker function of each stage")
+    sub.add_parser("verify", help="whether the stage table still matches the source")
     summary = sub.add_parser("summary", help="what each recorded process ran")
     summary.add_argument("records", nargs="+")
     check = sub.add_parser("check", help="the level of the edits in the working tree")
@@ -106,9 +124,12 @@ def main() -> None:
         "paths", nargs="*", help="default: every file changed since --base"
     )
     args = parser.parse_args()
-    {"stages": cmd_stages, "summary": cmd_summary, "check": cmd_check}[args.command](
-        args
-    )
+    {
+        "stages": cmd_stages,
+        "verify": cmd_verify,
+        "summary": cmd_summary,
+        "check": cmd_check,
+    }[args.command](args)
 
 
 if __name__ == "__main__":
