@@ -2,7 +2,7 @@
 
 stages                      the marker function of each stage
 summary RECORD...           what each recorded process ran, by stage and level
-check --record RECORD...    the level of the edits in the working tree
+check --record RECORD [FILE...]   the level of the edits in the working tree
 """
 
 import argparse
@@ -92,7 +92,10 @@ def main() -> None:
     summary.add_argument("records", nargs="+")
     check = sub.add_parser("check", help="the level of the edits in the working tree")
     check.add_argument(
-        "--record", nargs="+", required=True, help="record files or directories"
+        "--record",
+        action="append",
+        required=True,
+        help="a record file or directory; repeat the option for more",
     )
     check.add_argument("--base", default="HEAD", help="the revision the engine runs")
     check.add_argument(

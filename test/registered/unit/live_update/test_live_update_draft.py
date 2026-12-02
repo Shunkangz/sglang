@@ -296,6 +296,15 @@ class TestRecorderAndPlan(unittest.TestCase):
         result = self.plan("return x * 2", "return x * 3")
         self.assertEqual(result["rerun"], ["graphs"])
 
+    def test_a_refused_function_keeps_its_record(self):
+        # Not swappable, so a warm restart at least. It ran in the weight
+        # load, so the weights reload too.
+        result = self.plan("def helper(x):", "def helper(x, y=0):")
+        self.assertEqual(result["refused"], ["engine.py: helper: signature changed"])
+        self.assertEqual(result["level"], plan.WEIGHT)
+        result = self.plan("def policy(x):", "def policy(x, y=0):")
+        self.assertEqual(result["level"], plan.RESTART)
+
     def test_other_processes_and_partial_records(self):
         other = dict(self.record, kind="other")
         result = self.plan(

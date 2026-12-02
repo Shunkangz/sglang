@@ -42,6 +42,9 @@ class FileDiff:
     """Qualified names of the outermost functions whose body changed."""
     refused: List[str] = field(default_factory=list)
     """`<where>: <reason>` for every change a code swap cannot express."""
+    refused_functions: List[str] = field(default_factory=list)
+    """Qualified names of the functions among the refusals. They are not
+    swapped, but their stage record still says how heavy the restart is."""
 
 
 def _split(body) -> Tuple[Dict[str, list], List[str]]:
@@ -95,6 +98,7 @@ def _walk(old_body, new_body, prefix: str, out: FileDiff) -> None:
                     f"{qual}: one of {max(len(old_defs), len(new_defs))} "
                     "definitions with this name changed"
                 )
+                out.refused_functions.append(qual)
         else:
             _compare(old_defs[0], new_defs[0], qual, out)
 
@@ -115,8 +119,10 @@ def _compare(old, new, qual: str, out: FileDiff) -> None:
         opaque = _opaque_decorator(new)
         if _signature(old) != _signature(new):
             out.refused.append(f"{qual}: signature changed")
+            out.refused_functions.append(qual)
         elif opaque is not None:
             out.refused.append(f"{qual}: under the decorator {opaque}")
+            out.refused_functions.append(qual)
         else:
             out.changed.append(qual)
 

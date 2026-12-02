@@ -61,43 +61,59 @@ def lookup(
     return found
 
 
+def _ran(records: List[dict], key: str) -> Tuple[Dict[str, list], list]:
+    """Stages of a function in the rank records, and the other processes that ran it."""
+    stages: Dict[str, list] = {}
+    others = []
+    for record in records:
+        hit = lookup(record["functions"], key)
+        if hit is None:
+            continue
+        if record.get("kind") == "rank":
+            for stage, chain in hit.items():
+                stages.setdefault(stage, chain)
+        else:
+            others.append(record.get("pid"))
+    return stages, others
+
+
 def plan(
     changes: Iterable[Tuple[str, Optional[str], Optional[str]]], records: List[dict]
 ):
     """`changes`: (path under the sglang package, old source, new source).
     `records`: what `recorder.load_records` returns, one per process."""
     functions, refused, unknown = [], [], []
+    complete = bool(records) and all(r.get("complete") for r in records)
     for path, old_src, new_src in changes:
         diff = differ.diff_source(old_src, new_src)
         refused += [f"{path}: {reason}" for reason in diff.refused]
-        for qualname in diff.changed:
+        named = [(q, True) for q in diff.changed]
+        named += [(q, False) for q in diff.refused_functions]
+        for qualname, swappable in named:
             key = f"{path}::{qualname}"
-            stages: Dict[str, list] = {}
-            others = []
-            for record in records:
-                hit = lookup(record["functions"], key)
-                if hit is None:
-                    continue
-                if record.get("kind") == "rank":
-                    for stage, chain in hit.items():
-                        stages.setdefault(stage, chain)
-                else:
-                    others.append(record.get("pid"))
+            stages, others = _ran(records, key)
             if others:
                 # Only rank processes are restarted or swapped. Code another
                 # process ran (the HTTP server, the detokenizer) outlives both.
                 level = FULL
-            elif stages or (records and all(r.get("complete") for r in records)):
+            elif stages or complete:
                 level = level_of(stages)
-            else:
+            elif swappable:
                 unknown.append(key)
                 continue
+            else:
+                continue
+            if not swappable:
+                # A refused function is never swapped: a warm restart at least,
+                # and its record says whether the weights or the engine go too.
+                level = max(level, RESTART, key=LEVELS.index)
             functions.append(
                 {
                     "function": key,
                     "level": level,
                     "stages": stages,
                     "other_processes": others,
+                    "swappable": swappable,
                 }
             )
     levels = [f["level"] for f in functions]
@@ -130,7 +146,8 @@ def format_plan(result: dict, why: bool = False) -> str:
         where = ", ".join(f["stages"]) or "no stage: it never ran in a rank"
         if f["other_processes"]:
             where = f"a process that is not a rank (pid {f['other_processes'][0]})"
-        lines.append(f"differ  body changed: {f['function']}")
+        what = "body changed" if f["swappable"] else "refused function"
+        lines.append(f"differ  {what}: {f['function']}")
         lines.append(f"record  ran in: {where}  ->  {f['level']}")
         if why:
             for stage, chain in f["stages"].items():
