@@ -197,6 +197,58 @@ class TestDiffer(unittest.TestCase):
         self.assertEqual(changed, [])
         self.assertIn("definitions with this name changed", refused[0])
 
+    def test_a_refusal_names_the_functions_it_covers(self):
+        # Their stage records still decide how heavy the restart is.
+        def covered(old, new):
+            d = differ.diff_source(BASE, _edit(BASE, old, new))
+            return d.refused, d.refused_functions
+
+        self.assertEqual(
+            covered("def h(n):\n    return [i for i in range(n)]\n", ""),
+            (["h: removed"], ["h"]),
+        )
+        refused, functions = covered("def h(n)", "def h2(n)")
+        self.assertEqual(functions, ["h"])
+        self.assertEqual(
+            covered("    @staticmethod\n", "    @staticmethod\n    @cache\n"),
+            (["A.g: decorators changed"], ["A.g"]),
+        )
+        everything = ["A", "A.x", "A.f", "A.g", "A.cached"]
+        self.assertEqual(
+            covered("class A:", "class A(dict):"), (["A: bases changed"], everything)
+        )
+        self.assertEqual(
+            covered("class A:\n", "class A:\n    SIZE = 2\n"),
+            (["A: statements outside def/class changed"], everything),
+        )
+        # Module state can be read from anywhere: no record can bound it.
+        self.assertEqual(covered("LIMIT = 4", "LIMIT = 8")[1], [])
+
+    def test_a_nested_signature_is_part_of_the_signature(self):
+        # A closure made before the swap keeps its defaults, annotations and
+        # decorators, so the swap cannot change them.
+        refused = self.diff("def inner(z):", "def inner(z, w=0):")[1]
+        self.assertEqual(
+            refused,
+            [
+                "A.f: the definition of A.f.<locals>.inner changed, and what was "
+                "made from it before the swap would keep the old one"
+            ],
+        )
+        lam = "def k():\n    return lambda v=1: v\n"
+        d = differ.diff_source(lam, lam.replace("v=1", "v=2"))
+        self.assertEqual((d.changed, d.refused_functions), ([], ["k"]))
+        # A nested function added, or a nested body edited, is a body edit.
+        self.assertEqual(
+            self.diff(
+                "        return inner(y)",
+                "        def extra():\n            return 0\n\n"
+                "        return inner(y) + extra()",
+            ),
+            (["A.f"], []),
+        )
+        self.assertEqual(self.diff("return z + 1", "return z + 2"), (["A.f"], []))
+
     def test_decorators(self):
         self.assertEqual(self.diff("return y", "return y + 1"), (["A.g"], []))
         self.assertEqual(
@@ -340,6 +392,24 @@ class TestRecorderAndPlan(unittest.TestCase):
         self.assertEqual(
             result["stale"], ["no record is from a rank: init_model_worker never ran"]
         )
+
+    def test_removed_and_redecorated_functions_keep_their_records(self):
+        # `load` ran while the weights loaded. Removing it, or wrapping it in a
+        # decorator, changes what the weights are: the weights reload.
+        removed = _edit(
+            _edit(ENGINE, "def load():\n    return helper(1)\n\n\n", ""),
+            "        load()\n",
+            "",
+        )
+        result = plan.plan([("engine.py", ENGINE, removed)], [self.record])
+        self.assertEqual(result["level"], plan.WEIGHT)
+        result = self.plan("def load():", "@functools.cache\ndef load():")
+        self.assertEqual(result["level"], plan.WEIGHT)
+        # A refused class covers every method in it.
+        result = self.plan("class Sched:", "class Sched(object):")
+        covered = {f["function"] for f in result["functions"]}
+        self.assertIn("engine.py::Sched.loop", covered)
+        self.assertEqual(result["level"], plan.RESTART)
 
     def test_other_processes_and_partial_records(self):
         other = dict(self.record, kind="other")
