@@ -66,6 +66,7 @@ import math
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
+import numpy as np
 import torch
 
 from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
@@ -95,7 +96,7 @@ from sglang.srt.mem_cache.memory_pool import (
     MLATokenToKVPool,
     unwrap_write_loc,
 )
-from sglang.srt.utils import ceil_div, is_cuda
+from sglang.srt.utils import is_cuda
 from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
@@ -160,6 +161,21 @@ def _view_bytes(
 ) -> torch.Tensor:
     nbytes = math.prod(shape) * dtype.itemsize
     return buf[offset : offset + nbytes].view(dtype).view(shape)
+
+
+def _to_device(array: np.ndarray, device) -> torch.Tensor:
+    tensor = torch.from_numpy(np.ascontiguousarray(array, dtype=np.int64))
+    if torch.device(device).type == "cuda":
+        # Pinned source: ordered on the current stream without a host sync.
+        return tensor.pin_memory().to(device, non_blocking=True)
+    return tensor.to(device)
+
+
+def _ragged_arange(counts: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """(row, offset within row) of every element of rows sized ``counts``."""
+    rows = np.repeat(np.arange(counts.size, dtype=np.int64), counts)
+    starts = np.cumsum(counts) - counts
+    return rows, np.arange(rows.size, dtype=np.int64) - starts[rows]
 
 
 class _ScratchSlot:
@@ -402,48 +418,64 @@ class PageInterleaveKVPoolMixin:
         # ONE cyclic rotation run (graft-declined inserts + per-request
         # bases), so a rank owns at most ceil(K_i / N) of its pages, and the
         # cross-request dedup below only shrinks per-rank counts.
-        empty = torch.empty((0,), dtype=torch.int64, device=self.device)
-        prefix_parts = []
-        chunk_parts = []
-        block_pages = 0
-        for i in range(len(prefix_lens_cpu)):
-            prefix_len, seq_len = int(prefix_lens_cpu[i]), int(seq_lens_cpu[i])
-            assert prefix_len % ps == 0, (
+        prefix_lens = np.asarray(prefix_lens_cpu, dtype=np.int64).reshape(-1)
+        seq_lens = np.asarray(seq_lens_cpu, dtype=np.int64).reshape(-1)
+        unaligned = prefix_lens % ps != 0
+        if unaligned.any():
+            raise AssertionError(
                 f"sharded prefill requires physical-page-aligned prefixes "
                 f"(the radix-tree match quantum), got prefix_len="
-                f"{prefix_len}, page_size={ps}"
+                f"{int(prefix_lens[unaligned][0])}, page_size={ps}"
             )
-            row = req_to_token[req_pool_indices[i]]
-            if prefix_len:
-                pages_i = row[:prefix_len:ps].long() // ps
-                prefix_parts.append(pages_i)
-                block_pages += ceil_div(prefix_len // ps, shard_size)
-                if self._debug_plan_checks:
-                    # Owner-congruence: each request's prefix owners must be
-                    # exactly cyclic — the block bound above relies on it. A
-                    # broken rotation would overflow a rank's block and the
-                    # translation would silently address the wrong scratch
-                    # rows. Fail loud instead (debug mode syncs).
+        n_prefix_pages = prefix_lens // ps
+        n_chunk_pages = np.where(
+            seq_lens > prefix_lens, -(-(seq_lens - prefix_lens) // ps), 0
+        )
+        block_pages = int((-(-n_prefix_pages // shard_size)).sum())
+
+        # Every request's page samples in one indexed read, at coordinates the
+        # host derives from the lengths. Indexing req_to_token with a device
+        # scalar per request would read each one back, a host sync behind the
+        # in-flight forward.
+        prefix_rows, prefix_offsets = _ragged_arange(n_prefix_pages)
+        chunk_rows, chunk_offsets = _ragged_arange(n_chunk_pages)
+        sizes = [prefix_rows.size, chunk_rows.size]
+        device = req_to_token.device
+        if sum(sizes):
+            rows = np.concatenate([prefix_rows, chunk_rows])
+            cols = np.concatenate(
+                [prefix_offsets * ps, prefix_lens[chunk_rows] + chunk_offsets * ps]
+            )
+            index = _to_device(np.stack([rows, cols]), device)
+            req_rows = req_pool_indices.to(device, non_blocking=True)[index[0]]
+            samples = req_to_token[req_rows, index[1]].long() // ps
+        else:
+            samples = torch.empty((0,), dtype=torch.int64, device=device)
+        prefix_samples, chunk_pages = torch.split(samples, sizes)
+
+        if self._debug_plan_checks and sizes[0]:
+            # Owner-congruence: each request's prefix owners must be exactly
+            # cyclic — the block bound above relies on it. A broken rotation
+            # would overflow a rank's block and the translation would silently
+            # address the wrong scratch rows. Fail loud instead (debug mode
+            # accepts the readback).
+            per_request = np.split(
+                prefix_samples.cpu().numpy(), np.cumsum(n_prefix_pages)[:-1]
+            )
+            for i, pages_i in enumerate(per_request):
+                if pages_i.size:
                     owners = pages_i % shard_size
-                    expected = (
-                        int(owners[0])
-                        + torch.arange(
-                            owners.numel(), dtype=torch.int64, device=self.device
-                        )
-                    ) % shard_size
-                    assert torch.equal(owners, expected), (
+                    expected = (owners[0] + np.arange(owners.size)) % shard_size
+                    assert np.array_equal(owners, expected), (
                         f"sharded prefix owners of request {i} are not "
                         f"cyclic — rotation base out of sync "
                         f"(owners[:16]={owners[:16].tolist()})"
                     )
-            if seq_len > prefix_len:
-                chunk_parts.append(row[prefix_len:seq_len:ps].long() // ps)
 
         # A prefix page shared by several requests gathers into ONE scratch
         # slot (torch.unique sorts — deterministic, mirrored); chunk pages
         # are per-request fresh allocations, disjoint by construction.
-        prefix_pages = torch.unique(torch.cat(prefix_parts)) if prefix_parts else empty
-        chunk_pages = torch.cat(chunk_parts) if chunk_parts else empty
+        prefix_pages = torch.unique(prefix_samples) if sizes[0] else prefix_samples
         n_prefix = prefix_pages.numel()
         n_chunk = chunk_pages.numel()
         n_prefix_slots = shard_size * block_pages

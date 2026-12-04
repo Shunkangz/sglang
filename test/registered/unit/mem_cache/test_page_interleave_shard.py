@@ -53,12 +53,14 @@ and attention coverage lives in ``test_page_sharded_dsa_attention.py``.
 
 import ctypes
 import gc
+import linecache
 import math
 import shutil
 import tempfile
 import threading
 import unittest
 import unittest.mock
+import warnings
 from array import array
 from contextlib import contextmanager, nullcontext
 from itertools import product
@@ -1084,18 +1086,18 @@ def _chain_row(pages, seq_len):
     return row
 
 
-def _make_pool_stub(spec, shard_rank=0, debug=True, table_pages=4096):
+def _make_pool_stub(spec, shard_rank=0, debug=True, table_pages=4096, device="cpu"):
     """A SimpleNamespace carrying exactly the state begin_shard_extend /
     translate_loc_to_scratch read."""
     stub = SimpleNamespace()
     stub.shard_spec = spec
     stub.shard_rank = shard_rank
-    stub.device = "cpu"
+    stub.device = device
     stub.start_layer = 0
     stub._chunk_base = spec.max_prefix_tokens
     stub._trash_base = spec.max_prefix_tokens + spec.chunk_tokens
     stub._page_pos = torch.full(
-        (table_pages,), stub._trash_base // PS, dtype=torch.int32
+        (table_pages,), stub._trash_base // PS, dtype=torch.int32, device=device
     )
     stub._local_page_stride = table_pages
     stub._epoch = 0
@@ -1264,6 +1266,41 @@ class TestBeginShardExtendPlan(CustomTestCase):
                 [_chain_row(pages, 8 * PS)],
             )
         self.assertIn("cyclic", str(ctx.exception))
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
+class TestBeginShardExtendRowSyncs(CustomTestCase):
+    """The plan reads every request's row in one indexed read; indexing
+    req_to_token with a device scalar per request would sync each time."""
+
+    def test_reading_request_rows_does_not_sync(self):
+        bs = 8
+        stub = _make_pool_stub(_make_spec(), 0, debug=False, device="cuda")
+        rows = [
+            _chain_row(
+                _chain_pages(base=i % N, n_pages=4, local_start=5 + 4 * i), 4 * PS - 3
+            )
+            for i in range(bs)
+        ]
+        table = torch.stack(rows).cuda()
+        req_pool_indices = torch.arange(bs, device="cuda")
+        torch.cuda.synchronize()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            torch.cuda.set_sync_debug_mode("warn")
+            try:
+                PageInterleaveKVPoolMixin.begin_shard_extend(
+                    stub, table, req_pool_indices, [3 * PS] * bs, [4 * PS - 3] * bs
+                )
+            finally:
+                torch.cuda.set_sync_debug_mode("default")
+        row_reads = [
+            linecache.getline(w.filename, w.lineno).strip()
+            for w in caught
+            if "synchronizing" in str(w.message)
+            and "req_to_token[" in linecache.getline(w.filename, w.lineno)
+        ]
+        self.assertEqual(row_reads, [])
 
 
 class TestScratchTranslation(CustomTestCase):
