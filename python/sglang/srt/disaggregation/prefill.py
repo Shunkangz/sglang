@@ -2068,9 +2068,17 @@ class SchedulerDisaggregationPrefillMixin:
         # host-tensor indices waits on their copy's event itself. CP and shard
         # filtering read the indices on the scheduler before that wait, so those
         # paths need a completed host copy even with CP-TP group sharing.
-        host_indices = (
-            getattr(sender, "supports_host_tensor_indices", False)
-            and sender.kv_mgr.kv_shard_size <= 1
+        # Under logical-page KV sharding position-page P of the row is owned by
+        # (kv_rotation_base + P) % N, so the shard filter can select by position
+        # and never read the indices: their copy stays in flight.
+        supports_host = getattr(sender, "supports_host_tensor_indices", False)
+        shard_size = sender.kv_mgr.kv_shard_size if supports_host else 1
+        positional_shard = (
+            supports_host and shard_size > 1 and req.kv_rotation_base is not None
+        )
+        host_indices = positional_shard or (
+            supports_host
+            and shard_size <= 1
             and not (
                 sender.kv_mgr.enable_all_cp_ranks_for_transfer
                 and not get_parallel().enable_dsa_cache_layer_split
@@ -2084,6 +2092,10 @@ class SchedulerDisaggregationPrefillMixin:
                 pages = kv_to_page_indices(kv_indices, page_size)
                 return pages, pages
             pages = kv_indices[::page_size] // page_size
+            if positional_shard:
+                # Local ids of every page; the sender keeps this rank's
+                # stride by position.
+                return async_d2h(pages // shard_size), pages
             return async_d2h(pages), pages
 
         def state_page_indices(kv_indices: torch.Tensor):
@@ -2324,6 +2336,11 @@ class SchedulerDisaggregationPrefillMixin:
                     send_state_indices,
                     num_kv_tokens=seg_end - seg_start,
                     indices_event=indices_event,
+                    shard_phase=(
+                        (req.kv_rotation_base + seg_start // page_size) % shard_size
+                        if positional_shard
+                        else None
+                    ),
                 )
             else:
                 sender.send(

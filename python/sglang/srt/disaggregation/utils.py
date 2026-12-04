@@ -1348,6 +1348,29 @@ def filter_kv_indices_for_shard_rank(
     return kv_indices[owned] // shard_size, positions[owned]
 
 
+def select_kv_indices_for_shard_rank(
+    *,
+    kv_indices: np.ndarray | torch.Tensor,
+    index_slice: slice,
+    shard_rank: int,
+    shard_size: int,
+    shard_phase: int,
+) -> Tuple[np.ndarray | torch.Tensor, np.ndarray]:
+    """Positional counterpart of filter_kv_indices_for_shard_rank.
+
+    ``kv_indices`` are the chunk's local page ids (logical id // N), and
+    ``shard_phase`` is the owner of its first page. A request's pages are owned
+    cyclically from its rotation base, so position k belongs to rank
+    ``(shard_phase + k) % N`` and this rank's pages are a stride slice. No id
+    is read, so the ids may still be landing in pinned host memory.
+    """
+    first = (shard_rank - shard_phase) % shard_size
+    positions = np.arange(
+        index_slice.start + first, index_slice.stop, shard_size, dtype=np.int64
+    )
+    return kv_indices[first::shard_size], positions
+
+
 def filter_kv_indices_for_cp_rank(
     kv_mgr: CommonKVManager,
     kv_indices: np.ndarray,

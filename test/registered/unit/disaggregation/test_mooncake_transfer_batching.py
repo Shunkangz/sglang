@@ -697,7 +697,7 @@ class TestMooncakeEarlySend(CustomTestCase):
                     conclude_state=None,
                     _transfer_start_time=None,
                     _next_send_wait_event=ready,
-                    _prepare_send_indices=lambda ids, state: (
+                    _prepare_send_indices=lambda ids, state, shard_phase=None: (
                         ids,
                         slice(0, 1),
                         last,

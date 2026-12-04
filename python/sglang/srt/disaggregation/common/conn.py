@@ -63,6 +63,7 @@ from sglang.srt.disaggregation.utils import (
     get_dsv41_spec_layout,
     get_spec_kv_layout,
     is_abort_failure_reason,
+    select_kv_indices_for_shard_rank,
     state_wire,
 )
 from sglang.srt.environ import envs
@@ -2776,6 +2777,7 @@ class CommonKVSender(BaseKVSender):
         self,
         kv_indices: npt.NDArray[np.int32],
         state_indices: Optional[List] = None,
+        shard_phase: Optional[int] = None,
     ) -> Tuple[npt.NDArray[np.int32], slice, bool, bool]:
         """Common pre-processing for send(): index tracking and CP-rank handling.
 
@@ -2787,7 +2789,18 @@ class CommonKVSender(BaseKVSender):
         self.curr_idx += len(kv_indices)
         is_last_chunk = self.curr_idx == self.num_kv_indices
 
-        if self.kv_mgr.kv_shard_size > 1:
+        if self.kv_mgr.kv_shard_size > 1 and shard_phase is not None:
+            # Local ids still landing in pinned memory: select by position.
+            kv_indices, index_slice = select_kv_indices_for_shard_rank(
+                kv_indices=kv_indices,
+                index_slice=index_slice,
+                shard_rank=self.kv_mgr.kv_shard_rank,
+                shard_size=self.kv_mgr.kv_shard_size,
+                shard_phase=shard_phase,
+            )
+            if len(kv_indices) == 0 and not is_last_chunk:
+                return kv_indices, index_slice, is_last_chunk, True
+        elif self.kv_mgr.kv_shard_size > 1:
             kv_indices, index_slice = filter_kv_indices_for_shard_rank(
                 kv_indices=kv_indices,
                 index_slice=index_slice,
@@ -2822,12 +2835,16 @@ class CommonKVSender(BaseKVSender):
         state_indices: Optional[List] = None,
         num_kv_tokens: Optional[int] = None,
         indices_event: Optional[object] = None,
+        shard_phase: Optional[int] = None,
     ):
+        """``shard_phase``: under logical-page KV sharding, the owner of the
+        first page when ``kv_indices`` are local page ids still landing in
+        host memory (see select_kv_indices_for_shard_rank)."""
         if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
             return
 
         kv_indices, index_slice, is_last_chunk, should_skip = (
-            self._prepare_send_indices(kv_indices, state_indices)
+            self._prepare_send_indices(kv_indices, state_indices, shard_phase)
         )
         if should_skip:
             return

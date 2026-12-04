@@ -69,7 +69,10 @@ import torch
 from parameterized import parameterized_class
 
 from sglang.srt.disaggregation.common.conn import CommonKVSender
-from sglang.srt.disaggregation.utils import filter_kv_indices_for_shard_rank
+from sglang.srt.disaggregation.utils import (
+    filter_kv_indices_for_shard_rank,
+    select_kv_indices_for_shard_rank,
+)
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     allocate_symmetric_buffer,
 )
@@ -1444,6 +1447,53 @@ class TestShardedPoolFootprint(CustomTestCase):
 class TestShardSendFilter(CustomTestCase):
     """P/D send side: rank r sends the pages with l % N == r, as its local page
     l // N, at their request-global send positions."""
+
+    def test_positional_selection_matches_the_value_filter(self):
+        rng = np.random.default_rng(0)
+        for _ in range(60):
+            phase = int(rng.integers(N))
+            n_pages = int(rng.integers(1, 3 * N + 3))
+            start = int(rng.integers(0, 6))
+            pages = np.array(
+                _chain_pages(phase, n_pages, local_start=int(rng.integers(1, 9)))
+            )
+            index_slice = slice(start, start + n_pages)
+            for rank in range(N):
+                ref_ids, ref_pos = filter_kv_indices_for_shard_rank(
+                    kv_indices=pages,
+                    index_slice=index_slice,
+                    shard_rank=rank,
+                    shard_size=N,
+                )
+                ids, pos = select_kv_indices_for_shard_rank(
+                    kv_indices=torch.from_numpy(pages // N),
+                    index_slice=index_slice,
+                    shard_rank=rank,
+                    shard_size=N,
+                    shard_phase=phase,
+                )
+                self.assertEqual(ids.tolist(), ref_ids.tolist())
+                self.assertEqual(pos.tolist(), ref_pos.tolist())
+
+    def test_sender_selects_by_phase_without_reading_the_indices(self):
+        sender = SimpleNamespace(
+            curr_idx=0,
+            num_kv_indices=2 * N + 1,
+            kv_mgr=SimpleNamespace(kv_shard_size=N, kv_shard_rank=1),
+        )
+        local = torch.arange(2 * N + 1)
+        with unittest.mock.patch(
+            "sglang.srt.disaggregation.common.conn.filter_kv_indices_for_shard_rank",
+            side_effect=AssertionError("the value filter read the indices"),
+        ):
+            ids, positions, is_last, skip = CommonKVSender._prepare_send_indices(
+                sender, local, None, shard_phase=3
+            )
+        first = (1 - 3) % N
+        self.assertEqual(ids.tolist(), local[first::N].tolist())
+        self.assertEqual(positions.tolist(), list(range(first, 2 * N + 1, N)))
+        self.assertTrue(is_last)
+        self.assertFalse(skip)
 
     def test_single_host_tensor_page_preserves_ownership_and_send_position(self):
         # A short last chunk has one page. NumPy must treat its torch-derived
