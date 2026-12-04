@@ -11,6 +11,7 @@ import torch
 import torch.distributed
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import (
     all_reduce_flags,
     poll_and_all_reduce_attn_cp_tp_group,
@@ -1811,10 +1812,21 @@ class SchedulerPPMixin:
                     target, mb_metadata[next_mb_id], next_pp_outputs
                 )
                 d2h_event = self._pp_result_done_event(mb_metadata[next_mb_id])
-                if (
+                has_sampling_mask = (
                     batch_result.logits_output is not None
                     and batch_result.logits_output.sampling_mask_output is not None
-                ):
+                )
+                # A PD prefill result is only read on the host. Copying it here,
+                # behind the receive, keeps its readback from waiting on later
+                # micro-batches queued on the schedule stream.
+                host_read_only = (
+                    self.disaggregation_mode == DisaggregationMode.PREFILL
+                    and (
+                        batch_result.logits_output is not None
+                        or not target.return_logprob
+                    )
+                )
+                if has_sampling_mask or host_read_only:
                     # `copy_to_cpu` records it again behind its copies.
                     batch_result.copy_done = d2h_event
                     batch_result.copy_to_cpu(
