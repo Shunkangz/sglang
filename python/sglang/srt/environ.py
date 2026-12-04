@@ -590,6 +590,9 @@ class Envs:
     # Master switch for all async-asserted invariant probes (NaN, Inf, OOB,
     # page alignment). Off in prod; tests turn it on to fail-fast on
     # numerical / index violations instead of getting silent NaN cascades.
+    # Count host-device syncs by call site into this directory, per scheduler
+    # process (debugging aid; see debug_utils/sync_census.py).
+    SGLANG_SYNC_CENSUS_DIR = EnvStr(None)
     SGLANG_ENABLE_ASYNC_ASSERT = EnvBool(False)
     SGLANG_ENABLE_NAN_LOGITS_CHECK = EnvBool(False)
     # Signal level for value/index validity checks (nan/inf/oob/...); see

@@ -100,6 +100,7 @@ from sglang.srt.configs.model_execution import (
 )
 from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
+from sglang.srt.debug_utils.sync_census import maybe_start_sync_census
 from sglang.srt.disaggregation import role_switch
 from sglang.srt.disaggregation.checksum import KvChecksumComputer
 from sglang.srt.disaggregation.decode import (
@@ -7726,6 +7727,8 @@ def run_scheduler_process(
     hit_exception = False
     try:
         scheduler = Scheduler(server_args, port_args)
+        # Debugging aid: count host syncs by call site (SGLANG_SYNC_CENSUS_DIR).
+        maybe_start_sync_census()
         get_foundry_adapter().log_init_summary()
 
         # Send initialization info back to the parent process
