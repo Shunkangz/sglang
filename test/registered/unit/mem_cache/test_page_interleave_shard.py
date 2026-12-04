@@ -55,6 +55,7 @@ import ctypes
 import gc
 import linecache
 import math
+import random
 import shutil
 import tempfile
 import threading
@@ -1251,6 +1252,88 @@ class TestBeginShardExtendPlan(CustomTestCase):
             [torch.arange(3 * PS, 4 * PS), torch.arange(9 * PS, 10 * PS)]
         )
         self.assertTrue(torch.equal(stub._send_rows, expect))
+
+    def test_random_batches_match_reference(self):
+        """Shared cached prefixes and empty prefixes mixed in one batch: the
+        device-built plan equals the brute-force reference on every rank, and
+        runs without a host sync on CUDA."""
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        rng = random.Random(0)
+        for trial in range(40):
+            requests, next_local = [], 5
+            for _ in range(rng.randint(1, 10)):
+                src = rng.choice(requests) if requests and rng.random() < 0.5 else None
+                shared = rng.randint(0, src["prefix"] // PS) if src else 0
+                base = (src["base"] + shared) % N if src else rng.randrange(N)
+                fresh = _chain_pages(base, 16, local_start=next_local)
+                next_local += 16
+                pages = (src["pages"][:shared] if src else []) + fresh
+                prefix = (shared + rng.choice([0, 1, 3, rng.randint(0, 5)])) * PS
+                seq = prefix + rng.randint(1, 4 * PS)
+                requests.append(
+                    dict(pages=pages, base=src["base"] if src else base, prefix=prefix)
+                )
+                requests[-1]["row"] = _chain_row(pages, seq)
+                requests[-1]["seq"] = seq
+            prefix_pages = [r["pages"][: r["prefix"] // PS] for r in requests]
+            slots, block = _reference_prefix_slots(prefix_pages)
+            chunk_pages = [
+                p
+                for r in requests
+                for p in r["pages"][r["prefix"] // PS : ceil_div(r["seq"], PS)]
+            ]
+            rows = [r["row"] for r in requests]
+            width = max(r.numel() for r in rows)
+            padded = torch.stack(
+                [
+                    torch.cat([r, torch.zeros(width - r.numel(), dtype=torch.int32)])
+                    for r in rows
+                ]
+            )
+            prefix_lens = [r["prefix"] for r in requests]
+            seq_lens = [r["seq"] for r in requests]
+            for device in devices:
+                for rank in range(N):
+                    stub = _make_pool_stub(
+                        _make_spec(chunk_pages=128),
+                        rank,
+                        debug=(device == "cpu"),
+                        device=device,
+                    )
+                    table = padded.to(device)
+                    req_indices = torch.arange(len(rows), device=device)
+                    sync_mode = "error" if device == "cuda" else None
+                    if sync_mode:
+                        torch.cuda.synchronize()
+                        torch.cuda.set_sync_debug_mode(sync_mode)
+                    try:
+                        PageInterleaveKVPoolMixin.begin_shard_extend(
+                            stub, table, req_indices, prefix_lens, seq_lens
+                        )
+                    finally:
+                        if sync_mode:
+                            torch.cuda.set_sync_debug_mode("default")
+                    msg = f"trial {trial} rank {rank} {device}"
+                    self.assertEqual(stub._block_pages, block, msg)
+                    expect = torch.full_like(stub._page_pos, stub._trash_base // PS)
+                    for page, slot in slots.items():
+                        expect[page] = slot
+                    for j, page in enumerate(chunk_pages):
+                        expect[page] = stub._chunk_base // PS + j
+                    self.assertTrue(torch.equal(stub._page_pos, expect), msg)
+                    own = sorted(
+                        (p for p in slots if p % N == rank), key=lambda p: p // N
+                    )
+                    local = [p // N for p in own] + [0] * (block - len(own))
+                    if block:
+                        self.assertEqual(stub._send_pages.cpu().tolist(), local, msg)
+                        send = torch.cat(
+                            [torch.arange(lp * PS, (lp + 1) * PS) for lp in local]
+                        )
+                        self.assertTrue(torch.equal(stub._send_rows.cpu(), send), msg)
+                    else:
+                        self.assertIsNone(stub._send_pages, msg)
+                        self.assertIsNone(stub._send_rows, msg)
 
     def test_owner_congruence_guard(self):
         """A rotation-base bug that breaks a request's prefix-owner

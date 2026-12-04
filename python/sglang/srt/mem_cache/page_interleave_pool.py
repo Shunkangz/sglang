@@ -178,6 +178,44 @@ def _ragged_arange(counts: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     return rows, np.arange(rows.size, dtype=np.int64) - starts[rows]
 
 
+def _assign_prefix_slots(
+    samples: torch.Tensor,
+    *,
+    shard_size: int,
+    shard_rank: int,
+    sort_stride: int,
+    block_pages: int,
+    page_pos: torch.Tensor,
+    own_local: torch.Tensor,
+) -> None:
+    """Assign a batch's sampled prefix pages their scratch slots on the device.
+
+    Owner-major: unique pages sorted by (owner, local page), so rank r's pages
+    sit contiguously at ``r * block_pages`` in local-page order — the order
+    rank r packs its send block, on every rank (mirrored). A page shared by
+    several requests takes ONE slot. Every shape is the host-known sample
+    count, so nothing synchronizes. ``own_local[:block_pages]`` receives this
+    rank's local pages in slot order; ``own_local[block_pages]`` absorbs the
+    writes of pages it does not own.
+    """
+    owners = samples % shard_size
+    # The key is injective in the page, so equal keys are duplicates.
+    key, order = torch.sort(owners * sort_stride + samples // shard_size)
+    pages, owners = samples[order], owners[order]
+    first = torch.ones_like(key, dtype=torch.bool)
+    first[1:] = key[1:] != key[:-1]
+    unique_index = torch.cumsum(first, 0) - 1
+    counts = torch.zeros(shard_size, dtype=torch.int64, device=samples.device)
+    counts.scatter_add_(0, owners, first.long())
+    # The block bound sum_i ceil(K_i / N) must hold for every owner.
+    torch._assert_async(counts.max() <= block_pages)
+    within = unique_index - (torch.cumsum(counts, 0) - counts)[owners]
+    # Duplicates carry the same page and slot: the scatter is deterministic.
+    page_pos[pages] = (owners * block_pages + within).to(torch.int32)
+    owned = first & (owners == shard_rank)
+    own_local.scatter_(0, torch.where(owned, within, block_pages), pages // shard_size)
+
+
 class _ScratchSlot:
     """One half of the double buffer: scratch tensors + ready event (the
     NCCL gather) or the ticket of its last multicast gather.
@@ -472,18 +510,15 @@ class PageInterleaveKVPoolMixin:
                         f"(owners[:16]={owners[:16].tolist()})"
                     )
 
-        # A prefix page shared by several requests gathers into ONE scratch
-        # slot (torch.unique sorts — deterministic, mirrored); chunk pages
-        # are per-request fresh allocations, disjoint by construction.
-        prefix_pages = torch.unique(prefix_samples) if sizes[0] else prefix_samples
-        n_prefix = prefix_pages.numel()
-        n_chunk = chunk_pages.numel()
+        # Chunk pages are per-request fresh allocations, disjoint by
+        # construction; prefix pages shared by several requests are deduped
+        # on the device by _assign_prefix_slots.
+        n_chunk = sizes[1]
         n_prefix_slots = shard_size * block_pages
         assert n_prefix_slots * ps <= spec.max_prefix_tokens, (
-            f"prefix ({n_prefix} pages, padded gather span "
-            f"{n_prefix_slots * ps} tokens) exceeds the scratch prefix "
-            f"capacity ({spec.max_prefix_tokens}) — the PrefillAdder scratch "
-            f"reservation should have deferred this batch"
+            f"prefix (padded gather span {n_prefix_slots * ps} tokens) exceeds "
+            f"the scratch prefix capacity ({spec.max_prefix_tokens}) — the "
+            f"PrefillAdder scratch reservation should have deferred this batch"
         )
         assert n_chunk * ps <= spec.chunk_tokens, (
             f"chunk ({n_chunk * ps} tokens) exceeds the scratch chunk "
@@ -491,31 +526,25 @@ class PageInterleaveKVPoolMixin:
         )
 
         self._page_pos.fill_(self._trash_base // ps)
-        if n_prefix:
-            # Owner-major slot assignment: sort the batch's unique pages by
-            # (owner, local page) so rank r's pages are contiguous at
-            # r * block_pages in local-page order — the same order rank r
-            # packs its send block below, on every rank (mirrored).
-            owners = prefix_pages % shard_size
-            local_pages = prefix_pages // shard_size
-            order = torch.argsort(owners * self._local_page_stride + local_pages)
-            sorted_pages = prefix_pages[order]
-            sorted_owners = owners[order]
-            counts = torch.bincount(sorted_owners, minlength=shard_size)
-            starts = torch.cumsum(counts, 0) - counts
-            within = (
-                torch.arange(n_prefix, dtype=torch.int64, device=self.device)
-                - starts[sorted_owners]
-            )
-            self._page_pos[sorted_pages] = (sorted_owners * block_pages + within).to(
-                torch.int32
+        # This rank's owned pages in slot order, padded to the regular
+        # allgather block with the reserved trash page (local page 0), whose
+        # rows the plan never references. The extra entry absorbs the writes
+        # of pages this rank does not own.
+        own_local = torch.zeros(block_pages + 1, dtype=torch.int64, device=device)
+        if sizes[0]:
+            _assign_prefix_slots(
+                prefix_samples,
+                shard_size=shard_size,
+                shard_rank=self.shard_rank,
+                sort_stride=self._local_page_stride,
+                block_pages=block_pages,
+                page_pos=self._page_pos,
+                own_local=own_local,
             )
         if n_chunk:
+            chunk_base = self._chunk_base // ps
             self._page_pos[chunk_pages] = torch.arange(
-                self._chunk_base // ps,
-                self._chunk_base // ps + n_chunk,
-                dtype=torch.int32,
-                device=self.device,
+                chunk_base, chunk_base + n_chunk, dtype=torch.int32, device=device
             )
 
         self._epoch += 1
@@ -523,23 +552,11 @@ class PageInterleaveKVPoolMixin:
         self._shard_extend_active = True
         self._translate_cache.clear()
         if block_pages:
-            # This rank's owned pages in slot order (already local-sorted) —
-            # logical page l is its local physical page l // N — padded to
-            # the regular allgather block with the reserved trash page
-            # (local page 0), whose rows the plan never references.
-            own_local = sorted_pages[sorted_owners == self.shard_rank] // shard_size
-            n_pad = block_pages - own_local.numel()
-            if n_pad:
-                own_local = torch.cat(
-                    [
-                        own_local,
-                        torch.zeros((n_pad,), dtype=torch.int64, device=self.device),
-                    ]
-                )
-            self._send_pages = own_local
+            # Logical page l is its owner's local physical page l // N.
+            self._send_pages = own_local[:block_pages]
             self._send_rows = (
-                own_local[:, None] * ps
-                + torch.arange(ps, dtype=torch.int64, device=self.device)
+                self._send_pages[:, None] * ps
+                + torch.arange(ps, dtype=torch.int64, device=device)
             ).reshape(-1)
             self._prefetch_layer(self.start_layer)
         else:
