@@ -272,7 +272,7 @@ class PageInterleaveKVPoolMixin:
         self._send_pages: Optional[torch.Tensor] = None
         self._send_rows: Optional[torch.Tensor] = None
         self._write_plan_key = None
-        self._write_plan: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        self._write_plan: Optional[torch.Tensor] = None
         self._translate_cache: Dict[Tuple[int, int], torch.Tensor] = {}
 
         scratch_bytes = sum(
@@ -617,22 +617,31 @@ class PageInterleaveKVPoolMixin:
 
     # ---- write plan (owner filter), cached per (loc tensor, epoch) --------------
 
-    def _get_write_plan(self, loc: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """(owned positions into ``loc``, their local physical rows).
+    def _get_write_plan(self, loc: torch.Tensor) -> torch.Tensor:
+        """This rank's local physical row for every token of ``loc``.
 
-        The same ``out_cache_loc`` tensor is passed for every layer of a
-        forward, so the owner filter is computed once per batch, not per
-        layer.
+        Tokens another rank owns target the reserved trash page (local page
+        0), which is never allocated, gathered or transferred. Writing every
+        token keeps the shape fixed: an owner filter (torch.nonzero) would
+        synchronize the forward stream mid-forward. The same ``out_cache_loc``
+        arrives at every layer of a forward, so this runs once per batch.
         """
+        if not self._shard_extend_active:
+            # The epoch only advances per sharded extend; outside one a reused
+            # buffer could carry different locations.
+            return self._local_rows_or_trash(loc)
         key = (loc.data_ptr(), loc.numel(), self._epoch)
         if self._write_plan_key != key:
-            owned_idx = torch.nonzero(
-                self.placement.local_mask(loc, self.shard_rank)
-            ).squeeze(1)
-            local_rows = self.placement.local_index(loc[owned_idx])
+            self._write_plan = self._local_rows_or_trash(loc)
             self._write_plan_key = key
-            self._write_plan = (owned_idx, local_rows)
         return self._write_plan
+
+    def _local_rows_or_trash(self, loc: torch.Tensor) -> torch.Tensor:
+        return torch.where(
+            self.placement.local_mask(loc, self.shard_rank),
+            self.placement.local_index(loc),
+            loc % self.shard_spec.page_size,
+        )
 
 
 class PageInterleaveMHATokenToKVPool(PageInterleaveKVPoolMixin, MHATokenToKVPool):
@@ -710,13 +719,12 @@ class PageInterleaveMHATokenToKVPool(PageInterleaveKVPoolMixin, MHATokenToKVPool
             slot.tensors["k"][rows] = cache_k
             slot.tensors["v"][rows] = cache_v
 
-        owned_idx, local_rows = self._get_write_plan(loc)
-        if owned_idx.numel() > 0:
+        if loc.numel() > 0:
             self._store_kv_layer(
                 layer_id - self.start_layer,
-                local_rows,
-                cache_k.index_select(0, owned_idx),
-                cache_v.index_select(0, owned_idx),
+                self._get_write_plan(loc),
+                cache_k,
+                cache_v,
             )
 
     def get_key_buffer(self, layer_id: int):
@@ -795,13 +803,12 @@ class PageInterleaveMLATokenToKVPool(PageInterleaveKVPoolMixin, MLATokenToKVPool
             if staged_k.dtype != self.dtype:
                 staged_k = staged_k.to(self.dtype)
             self._scratch_kv(slot)[rows] = staged_k
-        owned_idx, local_rows = self._get_write_plan(loc)
-        if owned_idx.numel() == 0:
+        if loc.numel() == 0:
             return
         super().set_kv_buffer(
             layer,
-            local_rows,
-            cache_k.index_select(0, owned_idx),
+            self._get_write_plan(loc),
+            cache_k,
             cache_v,
             layer_id_override=layer_id_override,
         )
@@ -824,14 +831,13 @@ class PageInterleaveMLATokenToKVPool(PageInterleaveKVPoolMixin, MLATokenToKVPool
             self._write_mla_kv_buffer(
                 slot.tensors["kv"], rows, cache_k_nope, cache_k_rope
             )
-        owned_idx, local_rows = self._get_write_plan(loc)
-        if owned_idx.numel() == 0:
+        if loc.numel() == 0:
             return
         super().set_mla_kv_buffer(
             layer,
-            local_rows,
-            cache_k_nope.index_select(0, owned_idx),
-            cache_k_rope.index_select(0, owned_idx),
+            self._get_write_plan(loc),
+            cache_k_nope,
+            cache_k_rope,
             layer_id_override=layer_id_override,
         )
 
@@ -930,8 +936,10 @@ class _PageInterleaveIndexKeyCache(IndexKeyCache):
     ) -> List[Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]]:
         """(buffer, token slots, selected token rows or None) for a write.
 
-        During an extend every token is staged at its scratch slot; owned
-        tokens also persist at their local slots. Writers apply their own
+        During an extend every token is staged at its scratch slot. Every
+        token also writes its local slot, or the reserved trash page when
+        another rank owns it, so the write keeps a fixed shape (an owner
+        filter would read the mask back). Writers apply their own
         quantization to each target, so sharded bytes match unsharded ones.
         """
         if loc.numel() == 0:
@@ -950,13 +958,7 @@ class _PageInterleaveIndexKeyCache(IndexKeyCache):
             )
         # Indexer callers may reuse or mutate their location tensors. Compute
         # fresh indices instead of memoizing only their pointer and length.
-        owned_idx = torch.nonzero(
-            pool.placement.local_mask(loc, pool.shard_rank)
-        ).squeeze(1)
-        if owned_idx.numel():
-            targets.append(
-                (local, pool.placement.local_index(loc[owned_idx]), owned_idx)
-            )
+        targets.append((local, pool._local_rows_or_trash(loc), None))
         return targets
 
     def store_quantized(

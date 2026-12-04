@@ -1342,18 +1342,64 @@ class TestScratchTranslation(CustomTestCase):
 
 
 class TestWritePlan(CustomTestCase):
-    def test_partial_tail_page_may_own_nothing(self):
-        spec = _make_spec(shard_rank=3)
+    """Every token gets a write row: its local row when this rank owns it,
+    the reserved trash page (local page 0) otherwise."""
+
+    def _stub(self, rank):
+        spec = _make_spec(shard_rank=rank)
         stub = SimpleNamespace()
+        stub.shard_spec = spec
         stub.placement = PageInterleavePlacement(spec)
-        stub.shard_rank = 3
+        stub.shard_rank = rank
         stub._epoch = 1
+        stub._shard_extend_active = True
         stub._write_plan_key = stub._write_plan = None
+        stub._local_rows_or_trash = lambda loc: (
+            PageInterleaveKVPoolMixin._local_rows_or_trash(stub, loc)
+        )
+        return stub
+
+    def test_partial_tail_page_may_own_nothing(self):
+        stub = self._stub(rank=3)
         # 10 tokens: all inside owner-0's page of the group.
         loc = torch.arange(8 * GS, 8 * GS + 10)
-        owned_idx, local_rows = PageInterleaveKVPoolMixin._get_write_plan(stub, loc)
-        self.assertEqual(owned_idx.numel(), 0)
-        self.assertEqual(local_rows.numel(), 0)
+        rows = PageInterleaveKVPoolMixin._get_write_plan(stub, loc)
+        self.assertTrue(torch.equal(rows, loc % PS))
+
+    def test_owned_tokens_write_local_rows_and_others_the_trash_page(self):
+        loc = torch.arange(8 * GS, 8 * GS + 3 * PS + 5)
+        for rank in range(N):
+            stub = self._stub(rank)
+            rows = PageInterleaveKVPoolMixin._get_write_plan(stub, loc)
+            owned = (loc // PS) % N == rank
+            self.assertTrue(
+                torch.equal(rows[owned], stub.placement.local_index(loc[owned]))
+            )
+            self.assertTrue(torch.equal(rows[~owned], loc[~owned] % PS))
+
+    def test_plan_is_reused_only_within_one_sharded_extend(self):
+        stub = self._stub(rank=0)
+        loc = torch.arange(GS, GS + PS)
+        rows = PageInterleaveKVPoolMixin._get_write_plan(stub, loc)
+        self.assertIs(PageInterleaveKVPoolMixin._get_write_plan(stub, loc), rows)
+        stub._epoch = 2
+        self.assertIsNot(PageInterleaveKVPoolMixin._get_write_plan(stub, loc), rows)
+        stub._shard_extend_active = False
+        rows = PageInterleaveKVPoolMixin._get_write_plan(stub, loc)
+        self.assertIsNot(PageInterleaveKVPoolMixin._get_write_plan(stub, loc), rows)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
+    def test_plan_issues_no_host_sync(self):
+        stub = self._stub(rank=1)
+        loc = torch.arange(8 * GS, 8 * GS + 3 * PS + 5, device="cuda")
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            rows = PageInterleaveKVPoolMixin._get_write_plan(stub, loc)
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        expected = PageInterleaveKVPoolMixin._get_write_plan(self._stub(1), loc.cpu())
+        self.assertTrue(torch.equal(rows.cpu(), expected))
 
 
 class TestShardedPoolFootprint(CustomTestCase):
@@ -1429,8 +1475,9 @@ class TestShardedPoolFootprint(CustomTestCase):
                 for pool in pools:
                     pool.set_kv_buffer(SimpleNamespace(layer_id=0), loc, cache_k, None)
                     tags = pool.kv_buffer[0][:, 0, :2].float()
-                    rows = torch.nonzero(tags[:, 0]).squeeze(1)
-                    # Every row past the padded page is filled, and no more.
+                    # Local page 0 [0, PS) is the reserved trash page absorbing
+                    # unowned writes; every allocated row past it is filled.
+                    rows = torch.nonzero(tags[PS:, 0]).squeeze(1) + PS
                     self.assertTrue(
                         torch.equal(rows, torch.arange(PS, PS + stock.size))
                     )

@@ -156,8 +156,9 @@ class TestShardedDSAIndexerWrite(unittest.TestCase):
                 torch.testing.assert_close(
                     scratch[sharded._page_pos.long()], reference_buffer, rtol=0, atol=0
                 )
+                # Local page 0 is the reserved trash page absorbing unowned writes.
                 torch.testing.assert_close(
-                    local_buffer, reference_buffer[::2], rtol=0, atol=0
+                    local_buffer[1:], reference_buffer[::2][1:], rtol=0, atol=0
                 )
         torch.cuda.synchronize()
 
