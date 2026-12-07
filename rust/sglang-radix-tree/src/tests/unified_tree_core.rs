@@ -1,5 +1,6 @@
 use crate::cache_action::{
-    BackupKV, FreeDeviceKV, RecoverSwaWithLockedFull, SwaRebuild, UpdatePendingBackupOnNodeSplit,
+    BackupKV, FreeDeviceKV, FreeRotatedDeviceKV, RecoverSwaWithLockedFull, SwaRebuild,
+    UpdatePendingBackupOnNodeSplit,
 };
 use std::sync::Mutex;
 
@@ -2256,6 +2257,112 @@ fn unsharded_node_has_no_rotation_phase() {
     tc.insert(&insert_params(&key, &[10, 11, 12]));
     let node = tc.match_prefix(&match_params(&key)).last_device_node_id;
     assert_eq!(tc.rotation_phase_of(node).unwrap(), None);
+}
+
+fn sharded_core(page_size: usize, page_interleaved: bool) -> UnifiedTreeCore<Vec<i64>> {
+    let params = CacheInitParams {
+        page_size,
+        page_interleaved,
+        ..Default::default()
+    };
+    UnifiedTreeCore::new(params, vec![FULL])
+}
+
+#[test]
+fn sharded_insert_types_its_duplicates_by_rotation_phase() {
+    let page_size = 4;
+    let mut tc = sharded_core(page_size, true);
+    let key: Vec<i64> = (0..3 * page_size as i64).collect();
+    let cached: Vec<i64> = (100..).take(key.len()).collect();
+    let fresh: Vec<i64> = (200..).take(key.len()).collect();
+    tc.insert(&InsertParams {
+        rotation_base: Some(1),
+        ..insert_params(&key, &cached)
+    });
+    // The request's first page is protected; its next two duplicate the chain's.
+    let result = tc.insert(&InsertParams {
+        rotation_base: Some(1),
+        prev_prefix_len: page_size,
+        ..insert_params(&key, &fresh)
+    });
+    let [action] = result.cache_actions.as_slice() else {
+        panic!(
+            "expected one FreeRotatedDeviceKV action, got {:?}",
+            action_kinds(&result.cache_actions)
+        );
+    };
+    let FreeRotatedDeviceKV {
+        indices,
+        rotation_phases,
+    } = expect_action::<FreeRotatedDeviceKV>(action.as_ref());
+    assert_eq!(indices.len(), 1);
+    assert!(indices[0].equal(&Tensor::from_slice(&fresh[page_size..])));
+    assert_eq!(rotation_phases.as_slice(), &[2]);
+}
+
+#[test]
+fn rotation_bases_without_an_interleaved_pool_keep_untyped_frees() {
+    let page_size = 4;
+    let mut tc = sharded_core(page_size, false);
+    let key: Vec<i64> = (0..2 * page_size as i64).collect();
+    let cached: Vec<i64> = (100..).take(key.len()).collect();
+    let fresh: Vec<i64> = (200..).take(key.len()).collect();
+    let params = |value| InsertParams {
+        rotation_base: Some(1),
+        ..insert_params(&key, value)
+    };
+    tc.insert(&params(&cached));
+    let result = tc.insert(&params(&fresh));
+    let [action] = result.cache_actions.as_slice() else {
+        panic!(
+            "expected one FreeDeviceKV action, got {:?}",
+            action_kinds(&result.cache_actions)
+        );
+    };
+    expect_action::<FreeDeviceKV>(action.as_ref());
+    let node = tc.match_prefix(&match_params(&key)).last_device_node_id;
+    let (_, step) = tc.evict_device_leaf(node, false).unwrap();
+    assert!(step.cache_actions.is_empty());
+    assert!(step.device_frees[&FULL][0].equal(&Tensor::from_slice(&cached)));
+}
+
+#[test]
+fn evicting_a_sharded_node_types_its_free_by_rotation_phase() {
+    let page_size = 4;
+    let mut tc = sharded_core(page_size, true);
+    let key: Vec<i64> = (0..4 * page_size as i64).collect();
+    let value: Vec<i64> = (100..).take(key.len()).collect();
+    let head = key[..2 * page_size].to_vec();
+    tc.insert(&InsertParams {
+        rotation_base: Some(3),
+        ..insert_params(&head, &value[..2 * page_size])
+    });
+    // The chain's tail becomes a leaf two pages down.
+    tc.insert(&InsertParams {
+        rotation_base: Some(3),
+        prev_prefix_len: 2 * page_size,
+        ..insert_params(&key, &value)
+    });
+    for (node_key, freed, phase) in [
+        (&key, &value[2 * page_size..], 5),
+        (&head, &value[..2 * page_size], 3),
+    ] {
+        let node = tc.match_prefix(&match_params(node_key)).last_device_node_id;
+        let (_, step) = tc.evict_device_leaf(node, false).unwrap();
+        assert!(step.device_frees.get(&FULL).is_none_or(Vec::is_empty));
+        let [action] = step.cache_actions.as_slice() else {
+            panic!(
+                "expected one FreeRotatedDeviceKV action, got {:?}",
+                action_kinds(&step.cache_actions)
+            );
+        };
+        let FreeRotatedDeviceKV {
+            indices,
+            rotation_phases,
+        } = expect_action::<FreeRotatedDeviceKV>(action.as_ref());
+        assert!(indices[0].equal(&Tensor::from_slice(freed)));
+        assert_eq!(rotation_phases.as_slice(), &[phase]);
+    }
 }
 
 fn tracked_insert_params<'k>(key: &'k Vec<i64>, value: &[i64]) -> InsertParams<'k, Vec<i64>> {

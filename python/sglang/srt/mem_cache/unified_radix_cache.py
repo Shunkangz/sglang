@@ -98,6 +98,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentDeviceSlot,
     FreeDeviceKV,
     FreeDeviceKVFullOnly,
+    FreeRotatedDeviceKV,
     UpdatePendingBackupOnNodeSplit,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import tree_slot_ids
@@ -2173,6 +2174,12 @@ class UnifiedRadixCache(BasePrefixCache):
             storage = self.kv_storage()
             for indices in action.indices:
                 storage.free_owner_rows(indices)
+        elif isinstance(action, FreeRotatedDeviceKV):
+            storage = self.kv_storage()
+            for indices, rotation_phase in zip(
+                action.indices, action.rotation_phases, strict=True
+            ):
+                storage.free_token_rows(indices, rotation_phase=rotation_phase)
         elif isinstance(action, BackupKV):
             if self.linker is not None:
                 self.linker.offload_nodes(action.node_ids)

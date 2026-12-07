@@ -31,6 +31,16 @@ class FreeDeviceKVFullOnly(msgspec.Struct, frozen=True):
     tree_owned: bool = False
 
 
+class FreeRotatedDeviceKV(msgspec.Struct, frozen=True):
+    """Free device KV slots under logical-page KV sharding: each run starts on
+    a page and its page k is owned by class ``(rotation_phases[i] + k) %
+    shard_size``, so the allocator splits the pages on the host instead of
+    reading their owners back. Sharded pools keep no window."""
+
+    indices: list[torch.Tensor]
+    rotation_phases: list[int]
+
+
 class ComponentAction(msgspec.Struct, frozen=True):
     """Base for component-routed actions; the cache dispatches each one to
     ``component_type``'s class-level ``apply_component_action``; every subclass
@@ -121,5 +131,9 @@ class SWARebuild(ComponentAction, frozen=True):
 
 # The cache handles these directly; split updates also reach their component.
 CacheAction = (
-    UpdatePendingBackupOnNodeSplit | FreeDeviceKV | FreeDeviceKVFullOnly | BackupKV
+    UpdatePendingBackupOnNodeSplit
+    | FreeDeviceKV
+    | FreeDeviceKVFullOnly
+    | FreeRotatedDeviceKV
+    | BackupKV
 )

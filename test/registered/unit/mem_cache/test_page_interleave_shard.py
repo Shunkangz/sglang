@@ -84,6 +84,7 @@ from sglang.srt.mem_cache.allocator.page_interleave import (
 )
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
+    EvictParams,
     EvictResult,
     InsertParams,
     MatchPrefixParams,
@@ -127,6 +128,9 @@ from sglang.srt.mem_cache.pool_host.page_interleave import (
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage import StorageBackendFactory
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
+from sglang.srt.mem_cache.unified_cache.components.base import (
+    ExternalLinkerLoadPhase,
+)
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import ceil_div
@@ -1285,6 +1289,159 @@ class TestRotationGraftDecline(_TreeCoreBackendCase):
         released = torch.cat(freed) if freed else torch.empty(0, dtype=torch.int64)
         # Only the 8 duplicate rows go back; the tail stays live in the tree.
         self.assertEqual(set(released.tolist()), set(own_locs[:8].tolist()))
+
+
+def _sharded_tree(allocator):
+    """A UnifiedRadixCache over the sharded allocator, Full component only."""
+    return UnifiedRadixCache(
+        CacheInitParams(
+            disable=False,
+            req_to_token_pool=ReqToTokenPool(
+                size=8,
+                row_width=256,
+                device=allocator.device,
+                enable_memory_saver=False,
+            ),
+            token_to_kv_pool_allocator=allocator,
+            page_size=PS,
+            eviction_policy="lru",
+            tree_slots=tree_slots_of((ComponentType.FULL,)),
+        )
+    )
+
+
+def _insert_row(tree, tokens, value, rotation_base, prev_prefix_len=0):
+    return tree.insert(
+        InsertParams(
+            key=RadixKey(array("q", tokens)),
+            value=value.to(dtype=torch.int64),
+            rotation_base=rotation_base,
+            prev_prefix_len=prev_prefix_len,
+        )
+    )
+
+
+@contextmanager
+def _typed_frees_only(allocator):
+    """Fail any free that splits pages by their device owners."""
+    real_free_pages = allocator._free_pages
+
+    def typed_only(pages, start_class=None):
+        assert start_class is not None, "loc-derived owners"
+        return real_free_pages(pages, start_class)
+
+    with unittest.mock.patch.object(allocator, "_free_pages", side_effect=typed_only):
+        yield
+
+
+@parameterized_class(("tree_core_backend",), [("python",), ("rust",)])
+class TestTreeFreesByRotationPhase(_TreeCoreBackendCase):
+    """The tree's own frees under logical-page KV sharding (eviction and the
+    insert's duplicate pages) carry the rotation phase of their run, so the
+    allocator types every page on the host, alone or in a free group."""
+
+    def test_eviction_frees_each_node_by_its_phase(self):
+        for need_sort in (False, True):
+            with self.subTest(need_sort=need_sort):
+                allocator = _make_allocator(need_sort=need_sort)
+                tree = _sharded_tree(allocator)
+                tokens = list(range(6 * PS))
+                value = _alloc_extend(allocator, 0, len(tokens), rotation_base=2)
+                # Two nodes of one chain: the leaf starts three pages down.
+                _insert_row(tree, tokens[: 3 * PS], value[: 3 * PS], 2)
+                _insert_row(tree, tokens, value, 2, prev_prefix_len=3 * PS)
+                with _typed_frees_only(allocator):
+                    result = tree.evict(EvictParams(num_tokens=len(tokens)))
+                self.assertEqual(result.num_tokens_evicted, len(tokens))
+                self.assertEqual(allocator.class_free_page_counts(), [32] * N)
+                allocator.debug_check_classes()
+
+    def test_insert_frees_duplicates_by_the_request_phase(self):
+        allocator = _make_allocator()
+        tree = _sharded_tree(allocator)
+        tokens = list(range(4 * PS))
+        _insert_row(tree, tokens, _alloc_extend(allocator, 0, len(tokens), 1), 1)
+        # Another request drew the same chain from the same base; its first
+        # page is protected and the other three duplicate the tree's.
+        fresh = _alloc_extend(allocator, 0, len(tokens), rotation_base=1)
+        expected = allocator.class_free_page_counts()
+        for owner in (2, 3, 0):  # position-pages 1-3 of a base-1 chain
+            expected[owner] += 1
+        with _typed_frees_only(allocator):
+            result = _insert_row(tree, tokens, fresh, 1, prev_prefix_len=PS)
+        self.assertEqual(result.prefix_len, len(tokens))
+        self.assertEqual(allocator.class_free_page_counts(), expected)
+        allocator.debug_check_classes()
+
+    def test_grouped_tree_frees_wait_for_the_group_end(self):
+        for need_sort in (False, True):
+            with self.subTest(need_sort=need_sort):
+                allocator = _make_allocator(need_sort=need_sort)
+                tree = _sharded_tree(allocator)
+                tokens = list(range(3 * PS))
+                cached = _alloc_extend(allocator, 0, len(tokens), rotation_base=3)
+                _insert_row(tree, tokens, cached, 3)
+                fresh = _alloc_extend(allocator, 0, len(tokens), rotation_base=3)
+                tail = _alloc_extend(allocator, 0, 2 * PS + 1, rotation_base=0)
+                before = allocator.class_free_page_counts()
+                with _typed_frees_only(allocator):
+                    allocator.free_group_begin()
+                    _insert_row(tree, tokens, fresh, 3)  # every page a duplicate
+                    tree.evict(EvictParams(num_tokens=len(tokens)))
+                    allocator.free_segment(tail, start_pos=0, rotation_base=0)
+                    self.assertEqual(allocator.class_free_page_counts(), before)
+                    allocator.free_group_end()
+                self.assertEqual(allocator.class_free_page_counts(), [32] * N)
+                free_pages = allocator.get_all_free_pages()
+                self.assertEqual(len(torch.unique(free_pages)), free_pages.numel())
+                allocator.debug_check_classes()
+
+    def test_aborted_linker_load_frees_its_slots_by_start_owner(self):
+        allocator = _make_allocator()
+        tree = _sharded_tree(allocator)
+        slots = allocator.alloc_cyclic(start_class=6, need_size=3 * PS)
+        transfer = PoolTransfer(
+            name=PoolName.KV,
+            device_indices=slots.to(torch.int64),
+            keys=["a", "b", "c"],
+            start_owner=6,
+        )
+        with _typed_frees_only(allocator):
+            tree.components[ComponentType.FULL].update_external_linker_load(
+                ExternalLinkerLoadPhase.ABORT, None, transfer, transfer, 0
+            )
+        self.assertEqual(allocator.class_free_page_counts(), [32] * N)
+        allocator.debug_check_classes()
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
+@parameterized_class(("tree_core_backend",), [("python",), ("rust",)])
+class TestTreeFreesNoHostSync(_TreeCoreBackendCase):
+    """A host sync in a tree free waits on the scheduler stream, which may be
+    queued behind an in-flight forward."""
+
+    def test_insert_dedupe_and_eviction_issue_no_host_sync(self):
+        for grouped in (False, True):
+            with self.subTest(grouped=grouped):
+                allocator = _make_allocator(device="cuda")
+                tree = _sharded_tree(allocator)
+                tokens = list(range(4 * PS))
+                cached = _alloc_extend(allocator, 0, len(tokens), rotation_base=1)
+                _insert_row(tree, tokens, cached, 1)
+                fresh = _alloc_extend(allocator, 0, len(tokens), rotation_base=1)
+                torch.cuda.synchronize()
+                torch.cuda.set_sync_debug_mode("error")
+                try:
+                    if grouped:
+                        allocator.free_group_begin()
+                    _insert_row(tree, tokens, fresh, 1)
+                    tree.evict(EvictParams(num_tokens=len(tokens)))
+                    if grouped:
+                        allocator.free_group_end()
+                finally:
+                    torch.cuda.set_sync_debug_mode("default")
+                self.assertEqual(allocator.class_free_page_counts(), [32] * N)
+                allocator.debug_check_classes()
 
 
 def _chain_pages(base, n_pages, local_start=5):

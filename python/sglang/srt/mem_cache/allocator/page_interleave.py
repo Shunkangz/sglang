@@ -447,8 +447,8 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
         pending, self.free_group = self.free_group, None
         page_ids, self.free_page_ids_group = self.free_page_ids_group, []
         rotated, self.free_rotated_group = self.free_rotated_group, []
-        for pages, start_class in rotated:
-            self._free_pages(pages, start_class)
+        if rotated:
+            self._free_rotated_runs(rotated)
         if pending:
             merged = torch.cat(pending) if len(pending) > 1 else pending[0]
             page_ids.append(torch.unique(merged.long() // self.page_size))
@@ -464,38 +464,56 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
         """Return distinct logical pages to their owner classes.
 
         A freed page is immediately reusable — nothing strands. With
-        ``start_class``, ``pages`` is one chain's run whose page k is owned by
-        ``(start_class + k) % N``: class r takes the stride slice starting at
-        ``(r - start_class) % N``, with the same closed-form count as an
-        alloc_extend draw, so nothing is read back from the device.
+        ``start_class``, ``pages`` is one chain's run (see _free_rotated_runs).
+        """
+        if start_class is not None:
+            self._free_rotated_runs([(pages, start_class)])
+            return
+        shard_size = self.shard_size
+        owners = pages % shard_size
+        # One host sync for all classes (boolean-mask selection syncs once per
+        # class). The stable sort keeps each class in input order, as the
+        # masks did.
+        counts = (
+            torch.zeros(shard_size, dtype=torch.int64, device=pages.device)
+            .scatter_add_(0, owners, torch.ones_like(owners))
+            .tolist()
+        )
+        grouped = torch.split(pages[torch.argsort(owners, stable=True)], counts)
+        self._release_to_classes([(freed,) for freed in grouped], counts)
+
+    def _free_rotated_runs(self, runs: List[Tuple[torch.Tensor, int]]) -> None:
+        """Return chain runs of distinct logical pages to their owner classes.
+
+        Run ``(pages, start_class)`` has page k owned by ``(start_class + k) %
+        N``: class r takes the stride slice starting at ``(r - start_class) %
+        N``, with the same closed-form count as an alloc_extend draw, so
+        nothing is read back from the device. A class takes every run's slice
+        in one concatenation.
         """
         shard_size = self.shard_size
-        if start_class is not None:
-            counts = self._class_counts(start_class, len(pages), shard_size)
-            grouped = (
-                pages[(r - start_class) % shard_size :: shard_size] if count else None
-                for r, count in enumerate(counts)
-            )
-        else:
-            owners = pages % shard_size
-            # One host sync for all classes (boolean-mask selection syncs once per
-            # class). The stable sort keeps each class in input order, as the
-            # masks did.
-            counts = (
-                torch.zeros(shard_size, dtype=torch.int64, device=pages.device)
-                .scatter_add_(0, owners, torch.ones_like(owners))
-                .tolist()
-            )
-            grouped = torch.split(pages[torch.argsort(owners, stable=True)], counts)
-        for r, freed in enumerate(grouped):
+        freed_by_class: List[List[torch.Tensor]] = [[] for _ in range(shard_size)]
+        counts = [0] * shard_size
+        for pages, start_class in runs:
+            run_counts = self._class_counts(start_class, len(pages), shard_size)
+            for r, count in enumerate(run_counts):
+                if count:
+                    freed_by_class[r].append(
+                        pages[(r - start_class) % shard_size :: shard_size]
+                    )
+                    counts[r] += count
+        self._release_to_classes(freed_by_class, counts)
+
+    def _release_to_classes(self, freed_by_class, counts: List[int]) -> None:
+        for r, freed in enumerate(freed_by_class):
             if counts[r] == 0:
                 continue
             if self.need_sort:
-                # Stage the split view; merge_and_sort_free concatenates.
-                self.class_staged_pages[r].append(freed)
+                # Stage the split views; merge_and_sort_free concatenates.
+                self.class_staged_pages[r].extend(freed)
                 self.class_num_staged_pages[r] += counts[r]
             else:
-                self.class_free_pages[r] = torch.cat((freed, self.class_free_pages[r]))
+                self.class_free_pages[r] = torch.cat((*freed, self.class_free_pages[r]))
 
         if self.debug_mode:
             self.debug_check_classes()

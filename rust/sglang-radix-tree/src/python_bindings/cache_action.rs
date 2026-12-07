@@ -3,8 +3,8 @@
 use super::*;
 use crate::cache_action::{
     BackupKV, FreeComponentDeviceSlot, FreeComponentHostSlot, FreeDeviceKV, FreeDeviceKVFullOnly,
-    MambaEvictExcessPathStates, RebuildFullToSwaMapping, RecoverSwaWithLockedFull, SwaRebuild,
-    UpdatePendingBackupOnNodeSplit,
+    FreeRotatedDeviceKV, MambaEvictExcessPathStates, RebuildFullToSwaMapping,
+    RecoverSwaWithLockedFull, SwaRebuild, UpdatePendingBackupOnNodeSplit,
 };
 
 impl FreeDeviceKV {
@@ -20,6 +20,14 @@ impl FreeDeviceKVFullOnly {
         let tag = self.tag();
         let indices = PyList::new(py, self.indices.into_iter().map(PyTensor))?;
         (tag, indices, self.tree_owned).into_py_any(py)
+    }
+}
+
+impl FreeRotatedDeviceKV {
+    pub(crate) fn into_py_tagged(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let tag = self.tag();
+        let indices = PyList::new(py, self.indices.into_iter().map(PyTensor))?;
+        (tag, indices, self.rotation_phases).into_py_any(py)
     }
 }
 

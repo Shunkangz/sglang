@@ -71,6 +71,15 @@ pub struct FreeDeviceKVFullOnly {
     pub tree_owned: bool,
 }
 
+/// Device KV slices under logical-page KV sharding: run i starts on a page and its
+/// page k is owned by class `(rotation_phases[i] + k) % shard_size`, so the cache
+/// frees them without reading their owners back. Sharded pools keep no window.
+#[derive(Debug)]
+pub struct FreeRotatedDeviceKV {
+    pub indices: Vec<Tensor>,
+    pub rotation_phases: Vec<i64>,
+}
+
 /// Update cache-side write bookkeeping after a node split:
 ///
 ///     parent -> node    =>    parent -> new_node -> new_child
@@ -143,6 +152,11 @@ self::impl_cache_action!(FreeDeviceKV, "free_device_kv", insert_barrier = false)
 self::impl_cache_action!(
     FreeDeviceKVFullOnly,
     "free_device_kv_full_only",
+    insert_barrier = false
+);
+self::impl_cache_action!(
+    FreeRotatedDeviceKV,
+    "free_rotated_device_kv",
     insert_barrier = false
 );
 self::impl_cache_action!(BackupKV, "backup_kv");

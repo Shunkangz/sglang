@@ -6,6 +6,7 @@ use std::collections::{BinaryHeap, HashMap};
 
 use tch::{Kind, Tensor};
 
+use crate::cache_action::FreeRotatedDeviceKV;
 use crate::components::TreeComponent;
 use crate::components::{ComponentType, FULL, Family};
 use crate::node::ChildKeyType;
@@ -109,10 +110,18 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
         if target.contains(EvictLayer::Device) && node.has_device_value(FULL) {
             let value = node.device_value(FULL);
             freed = tree_core.component_reclaimable_value_len_(node_id, FULL);
-            device_frees
-                .entry(FULL)
-                .or_default()
-                .push(value.shallow_clone());
+            match tree_core.device_free_phase_(node_id) {
+                // Logical-page KV sharding: the value is one cyclic run from the
+                // node's phase, so its free reads no owners back.
+                Some(rotation_phase) => cache_actions.push(Box::new(FreeRotatedDeviceKV {
+                    indices: vec![value.shallow_clone()],
+                    rotation_phases: vec![rotation_phase],
+                })),
+                None => device_frees
+                    .entry(FULL)
+                    .or_default()
+                    .push(value.shallow_clone()),
+            }
             // NOTE: cd.value = None is deferred to _cascade_evict (Full as trigger)
             // because SWA's free_swa still needs to read Full.value.
         }

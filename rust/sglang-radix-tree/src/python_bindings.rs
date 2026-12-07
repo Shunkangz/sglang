@@ -457,6 +457,7 @@ pub struct TreeCoreInitParamsBinding {
     pub mamba_max_states_per_path: Option<usize>,
     pub mamba_host_only_checkpoint: bool,
     pub joint_lru: bool,
+    pub page_interleaved: bool,
 }
 
 impl TreeCoreInitParamsBinding {
@@ -489,6 +490,7 @@ impl TreeCoreInitParamsBinding {
             mamba_max_states_per_path: self.mamba_max_states_per_path,
             mamba_host_only_checkpoint: self.mamba_host_only_checkpoint,
             joint_lru: self.joint_lru,
+            page_interleaved: self.page_interleaved,
         })
     }
 }
@@ -496,7 +498,7 @@ impl TreeCoreInitParamsBinding {
 #[pymethods]
 impl TreeCoreInitParamsBinding {
     #[new]
-    #[pyo3(signature = (empty_device_indices, eviction_policy = "lru".to_string(), page_size = 1, is_write_back = false, enable_hicache = false, write_through_threshold = 256, swa_sliding_window_size = None, enable_kv_cache_events = false, mamba_cache_chunk_size = None, mamba_max_states_per_path = None, slru_protected_threshold = 2, swa_req_ring = false, tlru_tail_budget = 0, tlru_float_config = None, dynamo_kv_event_format = false, mamba_host_only_checkpoint = false, joint_lru = false, state_cost = None))]
+    #[pyo3(signature = (empty_device_indices, eviction_policy = "lru".to_string(), page_size = 1, is_write_back = false, enable_hicache = false, write_through_threshold = 256, swa_sliding_window_size = None, enable_kv_cache_events = false, mamba_cache_chunk_size = None, mamba_max_states_per_path = None, slru_protected_threshold = 2, swa_req_ring = false, tlru_tail_budget = 0, tlru_float_config = None, dynamo_kv_event_format = false, mamba_host_only_checkpoint = false, joint_lru = false, state_cost = None, page_interleaved = false))]
     fn new(
         empty_device_indices: Py<PyAny>,
         eviction_policy: String,
@@ -516,6 +518,7 @@ impl TreeCoreInitParamsBinding {
         mamba_host_only_checkpoint: bool,
         joint_lru: bool,
         state_cost: Option<(f64, f64)>,
+        page_interleaved: bool,
     ) -> Self {
         TreeCoreInitParamsBinding {
             eviction_policy,
@@ -536,6 +539,7 @@ impl TreeCoreInitParamsBinding {
             mamba_max_states_per_path,
             mamba_host_only_checkpoint,
             joint_lru,
+            page_interleaved,
         }
     }
 }

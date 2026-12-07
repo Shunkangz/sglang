@@ -2,7 +2,9 @@
 #![allow(unused_variables)]
 
 pub use crate::cache_action::{BackupKV, CacheAction, CacheActions};
-use crate::cache_action::{FreeDeviceKV, FreeDeviceKVFullOnly, UpdatePendingBackupOnNodeSplit};
+use crate::cache_action::{
+    FreeDeviceKV, FreeDeviceKVFullOnly, FreeRotatedDeviceKV, UpdatePendingBackupOnNodeSplit,
+};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
@@ -580,6 +582,9 @@ pub struct CacheInitParams {
     /// Keep SWA access ticks for joint Full/SWA eviction: the joint_lru policy on a
     /// Full/SWA tree over the unified memory pool's two-ended allocator.
     pub joint_lru: bool,
+    /// Whether the device KV pool is page-interleaved (logical-page KV sharding):
+    /// frees of rotated chains then carry their rotation phase.
+    pub page_interleaved: bool,
 }
 
 impl Default for CacheInitParams {
@@ -604,6 +609,7 @@ impl Default for CacheInitParams {
             mamba_max_states_per_path: None,
             mamba_host_only_checkpoint: false,
             joint_lru: false,
+            page_interleaved: false,
         }
     }
 }
@@ -668,6 +674,8 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) tlru_bookkeeping: bool,
     /// Atoms per radix page; children are keyed by their key's first page.
     pub(crate) page_size: usize,
+    /// Whether the device KV pool is page-interleaved (see CacheInitParams).
+    pub(crate) page_interleaved: bool,
     /// Whether the cache runs the write-back (vs write-through) policy.
     pub(crate) is_write_back: bool,
     /// Whether the host tier (HiCache) is wired.
@@ -1069,6 +1077,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             ),
             tlru_bookkeeping: params.eviction_policy.eq_ignore_ascii_case("tlru"),
             page_size: params.page_size,
+            page_interleaved: params.page_interleaved,
             is_write_back: params.is_write_back,
             enable_hicache: params.enable_hicache,
             is_host_memory_buffer_only: false,
@@ -2305,13 +2314,25 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 }));
             }
             if swa_already_freed < dup_len {
-                state.pending_actions.push(Box::new(FreeDeviceKV {
-                    indices: vec![value_slice.narrow(
-                        0,
-                        (dup_start + swa_already_freed) as i64,
-                        (dup_len - swa_already_freed) as i64,
-                    )],
-                }));
+                let run = value_slice.narrow(
+                    0,
+                    (dup_start + swa_already_freed) as i64,
+                    (dup_len - swa_already_freed) as i64,
+                );
+                match state.rotation_base.filter(|_| self.page_interleaved) {
+                    // The duplicates are the request's own pages, drawn under
+                    // its rotation base: their owners are known on the host.
+                    Some(rotation_base) => {
+                        let run_page = (cursor + dup_start + swa_already_freed) / self.page_size;
+                        state.pending_actions.push(Box::new(FreeRotatedDeviceKV {
+                            indices: vec![run],
+                            rotation_phases: vec![rotation_base + run_page as i64],
+                        }));
+                    }
+                    None => state
+                        .pending_actions
+                        .push(Box::new(FreeDeviceKV { indices: vec![run] })),
+                }
             }
         }
         state.overlap_node_id = None;
@@ -4868,17 +4889,29 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// The rotation base plus the node's first position-page: the shard owner
     /// of its first page, which host backups draw their slots from.
     pub fn rotation_phase_of(&self, node_id: NodeId) -> Result<Option<i64>, NodeAccessError> {
-        let node_idx = self.arena.resolve(node_id)?;
+        Ok(self.rotation_phase_(self.arena.resolve(node_id)?))
+    }
+
+    /// `rotation_phase_of` for a live node; frees of its device value are typed by it too.
+    pub(crate) fn rotation_phase_(&self, node_idx: NodeIdx_) -> Option<i64> {
         let mut node = self.arena.node(node_idx);
-        let Some(rotation_base) = node.rotation_base else {
-            return Ok(None);
-        };
+        let rotation_base = node.rotation_base?;
         let mut prefix_len = 0;
         while !node.is_root() {
             node = self.arena.node(node.parent());
             prefix_len += node.key.atom_len();
         }
-        Ok(Some(rotation_base + (prefix_len / self.page_size) as i64))
+        Some(rotation_base + (prefix_len / self.page_size) as i64)
+    }
+
+    /// The rotation phase that types a free of the node's device value, or None
+    /// unless the device pool is page-interleaved.
+    pub(crate) fn device_free_phase_(&self, node_idx: NodeIdx_) -> Option<i64> {
+        if self.page_interleaved {
+            self.rotation_phase_(node_idx)
+        } else {
+            None
+        }
     }
 
     /// Return input indices in depth-first, subtree-weight order.

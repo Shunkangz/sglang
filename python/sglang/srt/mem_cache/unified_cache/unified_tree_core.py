@@ -29,6 +29,7 @@ import torch
 
 from sglang.srt.disaggregation.kv_events import StorageMedium
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     DecLockRefResult,
@@ -53,6 +54,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     ComponentAction,
     FreeDeviceKV,
     FreeDeviceKVFullOnly,
+    FreeRotatedDeviceKV,
     UpdatePendingBackupOnNodeSplit,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import tree_slot_ids
@@ -491,6 +493,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         components: dict[ComponentType, TreeComponent],
     ):
         self.page_size = params.page_size
+        # Logical-page KV sharding: frees of rotated chains carry their phase.
+        self.page_interleaved = (
+            page_interleave_shard_size(params.token_to_kv_pool_allocator) > 1
+        )
         # Each family's slot id: the tree names a slot by its family, never by
         # a kind (one slot per family; several windows would list more).
         self._family_slot_ids: dict[str, ComponentType] = {}
@@ -691,6 +697,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             prefix_len += len(parent.key)
             parent = parent.parent
         return node.rotation_base + prefix_len // self.page_size
+
+    def device_free_phase(self, node: UnifiedTreeNode) -> Optional[int]:
+        """The rotation phase that types a free of ``node``'s device value, or
+        None unless the device pool is page-interleaved."""
+        return self.rotation_phase_of(node.id) if self.page_interleaved else None
 
     def rotation_base_below(self, node_id: NodeId, key: RadixKey) -> Optional[int]:
         """Return the rotation of the child that the first page would extend."""
@@ -1456,7 +1467,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Fire-and-forget actions safe to batch until the next barrier."""
         return isinstance(
             action,
-            (FreeDeviceKV, FreeDeviceKVFullOnly, UpdatePendingBackupOnNodeSplit),
+            (
+                FreeDeviceKV,
+                FreeDeviceKVFullOnly,
+                FreeRotatedDeviceKV,
+                UpdatePendingBackupOnNodeSplit,
+            ),
         )
 
     def _insert_walk_step(self, state: _InsertWalkState) -> None:
@@ -1556,7 +1572,17 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     FreeDeviceKVFullOnly([dup[:swa_already_freed]])
                 )
             if swa_already_freed < dup.numel():
-                state.pending_actions.append(FreeDeviceKV([dup[swa_already_freed:]]))
+                run = dup[swa_already_freed:]
+                rotation_base = state.params.rotation_base
+                if rotation_base is None or not self.page_interleaved:
+                    state.pending_actions.append(FreeDeviceKV([run]))
+                else:
+                    # The duplicates are the request's own pages, drawn under
+                    # its rotation base: their owners are known on the host.
+                    run_page = (abs_start + swa_already_freed) // self.page_size
+                    state.pending_actions.append(
+                        FreeRotatedDeviceKV([run], [rotation_base + run_page])
+                    )
         self._finish_insert_walk_node(state, node, prefix_len)
 
     def _finish_insert_walk_node(

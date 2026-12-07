@@ -21,6 +21,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.plan import TREE_TOKEN
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentDeviceSlot,
+    FreeRotatedDeviceKV,
     UpdatePendingBackupOnNodeSplit,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
@@ -162,7 +163,13 @@ class FullComponent(TreeComponent):
 
         # Device layer
         if EvictLayer.DEVICE in target and cd.value is not None:
-            device_frees[self.component_type].append(cd.value)
+            rotation_phase = self.tree_core.device_free_phase(node)
+            if rotation_phase is None:
+                device_frees[self.component_type].append(cd.value)
+            else:
+                # Logical-page KV sharding: the value is one cyclic run from
+                # the node's phase, so its free reads no owners back.
+                cache_actions.append(FreeRotatedDeviceKV([cd.value], [rotation_phase]))
             # Progress toward an eviction request and the ledger move are
             # both in allocator units (see reclaimable_value_len).
             freed = self.reclaimable_value_len(node)
@@ -516,7 +523,16 @@ class FullComponent(TreeComponent):
     ) -> Optional[PoolTransfer]:
         if phase == ExternalLinkerLoadPhase.ABORT:
             storage, sub_pool = self.storage_and_sub_pool()
-            storage.release_taken(sub_pool, transfer.device_indices)
+            if transfer.start_owner is None:
+                storage.release_taken(sub_pool, transfer.device_indices)
+            else:
+                # Sharded load slots are whole pages whose owners cycle from
+                # start_owner (alloc_cyclic).
+                storage.free_units(
+                    sub_pool,
+                    transfer.device_indices,
+                    rotation_phase=transfer.start_owner,
+                )
             return None
         return transfer
 

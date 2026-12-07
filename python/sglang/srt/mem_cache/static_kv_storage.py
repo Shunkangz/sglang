@@ -554,14 +554,23 @@ class StaticKVStorage:
     def release_taken(self, sub_pool: str, ids: torch.Tensor) -> None:
         self._band(sub_pool).free(ids)
 
-    def free_units(self, sub_pool: str, ids: torch.Tensor) -> None:
+    def free_units(
+        self, sub_pool: str, ids: torch.Tensor, *, rotation_phase: Optional[int] = None
+    ) -> None:
         if sub_pool == _WINDOW:
             self._allocator.free_swa_segment(ids, start_pos=0)
         else:
-            self._band(sub_pool).free_segment(ids, start_pos=0)
+            band = self._band(sub_pool)
+            band.free_segment(
+                ids, start_pos=0, **_rotation_kwargs(band, rotation_phase)
+            )
 
-    def free_token_rows(self, ids: torch.Tensor) -> None:
-        self._allocator.free_segment(ids, start_pos=0)
+    def free_token_rows(
+        self, ids: torch.Tensor, *, rotation_phase: Optional[int] = None
+    ) -> None:
+        self._allocator.free_segment(
+            ids, start_pos=0, **_rotation_kwargs(self._allocator, rotation_phase)
+        )
 
     def free_owner_rows(self, ids: torch.Tensor) -> None:
         self._allocator.free_full_segment(ids, start_pos=0)
@@ -1369,6 +1378,14 @@ def _static_state_entries(
         views=views,
         wire_entries=tuple(wire_entries),
     )
+
+
+def _rotation_kwargs(allocator, rotation_phase: Optional[int]) -> dict:
+    """Type a page-aligned run whose page k is owned by ``(rotation_phase + k)
+    % shard_size``; only the sharded allocator's free_segment takes it."""
+    if rotation_phase is None or page_interleave_shard_size(allocator) == 1:
+        return {}
+    return {"rotation_base": rotation_phase}
 
 
 def _kv_shard_rotation_bases(

@@ -20,6 +20,7 @@ from sglang.srt.disaggregation.kv_events import (
     namespaced_block_hash,
 )
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     DecLockRefResult,
@@ -45,6 +46,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentHostSlot,
     FreeDeviceKV,
     FreeDeviceKVFullOnly,
+    FreeRotatedDeviceKV,
     MambaEvictExcessPathStates,
     RebuildFullToSWAMapping,
     RecoverSWAWithLockedFull,
@@ -220,6 +222,10 @@ def _cache_action_from_tagged(action: tuple, ids: _CoreIds) -> CacheAction:
         return FreeDeviceKV(indices=list(action[1]))
     if tag == "free_device_kv_full_only":
         return FreeDeviceKVFullOnly(indices=list(action[1]), tree_owned=action[2])
+    if tag == "free_rotated_device_kv":
+        return FreeRotatedDeviceKV(
+            indices=list(action[1]), rotation_phases=list(action[2])
+        )
     if tag == "backup_kv":
         return BackupKV(node_ids=list(action[1]))
     if tag == "mamba_evict_excess_path_states":
@@ -657,6 +663,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 ),
                 # The joint Full/SWA LRU, kept only where uses_joint_lru holds.
                 joint_lru=uses_joint_lru(params, self.tree_components),
+                page_interleaved=(
+                    page_interleave_shard_size(params.token_to_kv_pool_allocator) > 1
+                ),
             ),
             # Each slot's id and family: the native core picks a slot's driver
             # by its family.
