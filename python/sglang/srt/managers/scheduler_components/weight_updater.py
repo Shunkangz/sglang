@@ -78,7 +78,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # The SchedulerWeightUpdaterManager methods Engine.collective_rpc may call.
-RPC_METHODS = ("save_remote_model", "save_sharded_model")
+RPC_METHODS = (
+    "save_remote_model",
+    "save_sharded_model",
+    "rebind_kernel",
+    "rollback_kernel_rebind",
+)
 
 
 def _merge_checksum_payloads(role_payloads: List[Tuple[str, Dict]]) -> Dict:
@@ -657,6 +662,17 @@ class SchedulerWeightUpdaterManager:
             pattern=params["pattern"],
             max_size=params["max_size"],
         )
+
+    def rebind_kernel(self, params):
+        # Point every captured graph node of one kernel at another kernel (see cuda_graph_rebind.py).
+        from sglang.srt.model_executor.runner_backend_utils import cuda_graph_rebind
+
+        logger.info("rebind_kernel: %s", cuda_graph_rebind.rebind_python_op(params))
+
+    def rollback_kernel_rebind(self, params):
+        from sglang.srt.model_executor.runner_backend_utils import cuda_graph_rebind
+
+        logger.info("rollback_kernel_rebind: %s", cuda_graph_rebind.rollback_last())
 
 
 def _is_later_dp_replica() -> bool:

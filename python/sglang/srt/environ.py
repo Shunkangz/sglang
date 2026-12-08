@@ -2079,6 +2079,8 @@ class Envs:
     # ===================================================================
     # Guards CUDA graph executable dedup via cudaGraphExecUpdate.
     SGLANG_ENABLE_CUDA_GRAPH_DEDUP = EnvBool(False)
+    # Clone captured graph templates so one kernel can be rebound in place (cuda_graph_rebind.py).
+    SGLANG_ENABLE_CUDA_GRAPH_REBIND = EnvBool(False)
     SGLANG_MEMORY_SAVER_CUDA_GRAPH = EnvBool(False)
     # Graph-input fill fast paths: skip the padding reset of an unpadded replay and copy
     # one dense integer dtype pair with a single foreach launch.

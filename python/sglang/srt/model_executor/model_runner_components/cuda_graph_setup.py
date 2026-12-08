@@ -41,6 +41,9 @@ from sglang.srt.model_executor.runner import (
     get_batch_sizes_to_capture,
     set_global_graph_memory_pool,
 )
+from sglang.srt.model_executor.runner_backend_utils.cuda_graph_rebind import (
+    registered as rebind_registered,
+)
 from sglang.srt.model_loader.utils import resolve_language_model
 from sglang.srt.platforms import current_platform
 from sglang.srt.platforms.interface import require_out_of_tree_impl
@@ -492,6 +495,7 @@ def finalize_cuda_graph_capture(model_runner: ModelRunner) -> None:
         model_runner.canary_manager.mark_init_finished()
 
 
+@rebind_registered("prefill")
 def capture_prefill_graph(
     *,
     model_runner: ModelRunner,
@@ -756,6 +760,7 @@ def capture_prefill_graph(
     return result(prefill_runner, mem_usage, capture_time)
 
 
+@rebind_registered("decode")
 def capture_decode_graph(
     *, model_runner: ModelRunner, prefill_runner: Optional[BaseRunner] = None
 ) -> GraphCapture:
