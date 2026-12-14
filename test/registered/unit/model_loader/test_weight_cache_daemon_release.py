@@ -22,11 +22,20 @@ import weakref
 from types import SimpleNamespace
 from unittest import mock
 
+import msgspec
+
+from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.device_communicators.pynccl import PyNcclCommunicator
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.weight_cache import daemon
 from sglang.srt.weight_cache.coordinator import RankMessage
+from sglang.srt.weight_cache.ipc_loader import _IpcSnapshotLoader
+from sglang.srt.weight_cache.snapshot_loader import (
+    Exported,
+    PublishPlan,
+    _PendingPublish,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -212,18 +221,35 @@ class TestDaemonEntryPoint(CustomTestCase):
             def __init__(self, **kwargs):
                 self.server_args = kwargs["server_args"]
                 self.pp_rank, self.tp_rank = 0, rank
-                self.transport_backend = SimpleNamespace(name="torch_ipc")
+                self.gpu_id = rank
+                self.transport_name = "torch_ipc"
+                self.preloaded_weights_bytes = 0
+                self.transport_backend = SimpleNamespace(
+                    name="torch_ipc", prepare_export=lambda state: {}
+                )
 
             def _load_weights(self):
                 step("load")
                 spec = SimpleNamespace(
                     quant_method="",
                     expert_placement="",
-                    digest=lambda include_rank: str(rank) if include_rank else "common",
+                    digest=lambda include_rank=True: (
+                        str(rank) if include_rank else "common"
+                    ),
                 )
-                return spec, 0
+                loader = _IpcSnapshotLoader(
+                    LoadConfig(),
+                    owner_backend=self.transport_backend,
+                    owner_sync=self._sync_publication,
+                )
+                loader._pending_publish = _PendingPublish(
+                    spec=spec,
+                    group=group,
+                    exported=Exported(storages={}),
+                )
+                return loader, 0
 
-            def _export_weights(self, *args):
+            def _prepare_export(self, *args):
                 step("export")
 
             def release_nccl_communicators(self):
@@ -237,9 +263,18 @@ class TestDaemonEntryPoint(CustomTestCase):
             messages = [message, message]
             if peer is not None:
                 messages[1 - rank] = peer[len(self.votes) - 1]
+            elif message.payload:
+                # Only the leader contributes a nonce. Replaying its plan
+                # twice would produce a version no follower can derive.
+                leader = msgspec.msgpack.decode(message.payload, type=PublishPlan)
+                follower = msgspec.structs.replace(leader, nonce=b"")
+                messages[1] = msgspec.structs.replace(
+                    message, payload=msgspec.msgpack.encode(follower)
+                )
             return messages
 
         group = SimpleNamespace(
+            rank_in_group=rank,
             world_size=world_size,
             ranks=list(range(world_size)),
             cpu_group=object(),
@@ -278,7 +313,9 @@ class TestDaemonEntryPoint(CustomTestCase):
         self.assertTrue(publication)
         self.assertEqual(
             self.calls,
-            ["load", "export", ("barrier", 7), "release", ("barrier", 7), "serve"],
+            ["load", "export"]
+            + [("barrier", 7)] * 4
+            + ["release", ("barrier", 7), "serve"],
         )
         self.assertEqual(self._run(rank=1, peer=self.votes), publication)
         self.assertNotEqual(self._run(), publication)

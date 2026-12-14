@@ -26,7 +26,7 @@ from sglang.srt.model_loader.loader import (
 )
 from sglang.srt.platforms import current_platform
 
-from .config import build_load_spec, path_checkpoint_id
+from .config import build_load_spec, path_checkpoint_id, snapshot_incompatibility
 from .coordinator import RankMessage, sync_ranks, sync_result
 from .protocol import (
     PROTOCOL_VERSION,
@@ -39,11 +39,14 @@ from .protocol import (
     resolve_cache_quantization,
     send_msg,
 )
+from .schema import SnapshotManifest
+from .snapshot_loader import Exported, SnapshotLoader
 from .transport import (
     AUTO_BACKEND,
     TORCH_IPC_BACKEND,
     VMM_FD_BACKEND,
     WeightCacheTransportBackend,
+    WeightTransport,
     check_hip_vmm_support,
     check_served_transport,
     get_client_transport_backend,
@@ -65,6 +68,164 @@ _DAEMON_LIVENESS_POLL_INTERVAL = 5.0
 # nothing unmaps them on garbage collection, and the driver releases this
 # process's mappings and address reservation when it exits.
 _LOADED_MODEL_TRANSPORTS: List[WeightCacheTransportBackend] = []
+
+
+# This wire format carries the existing daemon's named tensors. It cannot
+# describe arbitrary post-load Python state or attest to raw-load equivalence.
+_IPC_FORMAT = b"ipc-tensors-v1"
+
+
+def _named_buffers(model: nn.Module):
+    # Visit a shared module (e.g. one RoPE cache for every layer) only once,
+    # but retain each name when a buffer is registered in multiple places.
+    for prefix, module in model.named_modules():
+        yield from module.named_buffers(
+            prefix=prefix, recurse=False, remove_duplicate=False
+        )
+
+
+class _IpcTransport(WeightTransport):
+    """Bridge the existing typed tensor backends to the snapshot lifecycle.
+
+    Until load-diff lands each key identifies a named tensor, including its
+    dtype and view, instead of an untyped backing allocation. The backend
+    retains its existing alias handling. No handles travel in the manifest.
+    """
+
+    def __init__(self, *, backend):
+        self.backend = backend
+        self.entries = {}
+        self.shuffled = []
+        self.non_persistent = []
+        self.small_m_w8a16 = {}
+
+    def export_model(
+        self, model: nn.Module, *, preserve_aiter_shuffle: bool
+    ) -> Exported:
+        # state_dict includes ties and post-processing hooks, but omits
+        # non-persistent buffers such as rotary embedding caches.
+        tensors = {name: t.detach() for name, t in model.state_dict().items()}
+        params = dict(model.named_parameters(remove_duplicate=False))
+        buffers = {
+            name: buf.detach()
+            for name, buf in _named_buffers(model)
+            if name not in tensors
+        }
+        tensors.update(buffers)
+        self.non_persistent = list(buffers)
+        # Block-FP8 post-processing sets this per linear layer. The forward
+        # path reads it even on GPUs where the small-M kernel is disabled.
+        self.small_m_w8a16 = {
+            name: module.small_m_w8a16
+            for name, module in model.named_modules()
+            if hasattr(module, "small_m_w8a16")
+        }
+        if preserve_aiter_shuffle:
+            self.shuffled = [
+                name
+                for name, param in params.items()
+                if name.rsplit(".", 1)[-1] in ("w13_weight", "w2_weight")
+                and getattr(param, "is_shuffled", False) is True
+            ]
+        return Exported(
+            storages=tensors, shared=frozenset(params), load_diff=_IPC_FORMAT
+        )
+
+    def publish(self, *, storages, storages_meta):
+        # Drop all aliases before VMM packing so it can free each original
+        # allocation as it goes. The daemon has already dropped the model.
+        state = {
+            name: (tensor, storages_meta[name].sharing == "shared_ro")
+            for name, tensor in storages.items()
+        }
+        storages.clear()
+        self.entries = self.backend.prepare_export(state)
+        # The current client reads this marker from the transfer entry.
+        for name in self.shuffled:
+            if name in self.entries:
+                self.entries[name]["aiter_shuffled"] = True
+        return {
+            "transport_backend": self.backend.name,
+            "shuffled": self.shuffled,
+            "non_persistent": self.non_persistent,
+            "small_m_w8a16": self.small_m_w8a16,
+        }
+
+    def fetch(self, *, manifest, device):
+        raise RuntimeError("An IPC publisher cannot fetch its own snapshot")
+
+    @property
+    def zero_copy(self):
+        return True
+
+    def close(self):
+        self.backend.close()
+
+
+class _IpcSnapshotLoader(SnapshotLoader):
+    """A daemon owns a single immutable publication for its lifetime."""
+
+    def __init__(self, load_config, *, owner_backend, owner_sync):
+        super().__init__(load_config, owner=True)
+        self.publisher = _IpcTransport(backend=owner_backend)
+        self._owner_sync = owner_sync
+        self._manifest: Optional[SnapshotManifest] = None
+
+    def _sync(self, *, group, message, close_on_error=True):
+        # The daemon's world group uses --weight-cache-timeout and exits
+        # immediately on a failed collective to avoid hanging in teardown.
+        return self._owner_sync(message)
+
+    def _snapshot_support(self, *, spec, model_config, device_config):
+        if reason := snapshot_incompatibility(spec):
+            raise ValueError(reason)
+        self.spec = spec
+        return None
+
+    def _read_marker(self, *, group_tag):
+        return None  # A new daemon always loads its own checkpoint.
+
+    def _find(self, *, tag, version, device_config):
+        raise RuntimeError("An IPC publisher cannot read its own snapshot")
+
+    def _load_for_publish(self, *, loader, model_config, device_config, spec, raw_only):
+        # The daemon also supports checkpoint loaders such as RunAI which
+        # expose load_model only. Keep their normal post-processing exactly once.
+        model = loader.load_model(
+            model_config=model_config, device_config=device_config
+        )
+        try:
+            exported = self.publisher.export_model(
+                model,
+                preserve_aiter_shuffle=(
+                    self.publisher.backend.name == VMM_FD_BACKEND
+                    and current_platform.is_rocm()
+                    and not spec.quant_method
+                ),
+            )
+        except Exception as exc:
+            # Report a local export failure at the publication vote. Exceptions
+            # from the raw loader above must propagate immediately.
+            logger.exception("IPC snapshot export failed")
+            exported = Exported(storages={}, error=repr(exc))
+        return model, exported
+
+    def _make_transport(self):
+        return self.publisher
+
+    def _stage(self, *, tag, manifest):
+        self._manifest = manifest
+
+    def _announce(self, *, group_tag, version):
+        # The daemon opens its socket only after publish_snapshot returns
+        # successfully on every rank and the cluster readiness barrier passes.
+        pass
+
+    def _discard(self, *, tag, group_tag, version):
+        self._manifest = None
+
+    def download_model(self, model_config):
+        """The daemon handles its own model downloading."""
 
 
 class WeightCacheModelLoader(BaseModelLoader):
