@@ -29,7 +29,6 @@ from .config import snapshot_incompatibility
 from .protocol import (
     PROTOCOL_VERSION,
     check_ipc_quant_support,
-    daemon_alive,
     get_socket_path,
     handshake_with_daemon,
     load_spec_mismatches,
@@ -54,6 +53,7 @@ from .transport import (
     check_served_transport,
     get_client_transport_backend,
 )
+from .utils import daemon_alive
 
 logger = logging.getLogger(__name__)
 
