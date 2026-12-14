@@ -23,7 +23,6 @@ import os
 import socket
 import struct
 import tempfile
-import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -35,10 +34,12 @@ import torch
 from safetensors.torch import save_file
 from transformers import LlamaConfig, PretrainedConfig
 
+from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.layers.moe.utils import get_moe_runner_backend
 from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.weight_cache import ipc_loader
 from sglang.srt.weight_cache.config import build_load_spec, path_checkpoint_id
 from sglang.srt.weight_cache.daemon import WeightCacheDaemon
 from sglang.srt.weight_cache.ipc_loader import WeightCacheModelLoader
@@ -55,8 +56,9 @@ from sglang.srt.weight_cache.protocol import (
     recv_msg,
     send_msg,
 )
-from sglang.srt.weight_cache.schema import SNAPSHOT_REVISION, LoadSpec
+from sglang.srt.weight_cache.schema import SNAPSHOT_REVISION, LoadSpec, SnapshotManifest
 from sglang.srt.weight_cache.transport import (
+    AUTO_BACKEND,
     TORCH_IPC_BACKEND,
     VMM_FD_BACKEND,
     TorchIpcTransportBackend,
@@ -119,6 +121,31 @@ def _make_load_spec(
 
 def _make_message(**overrides):
     return msgspec.to_builtins(msgspec.structs.replace(_make_load_spec(), **overrides))
+
+
+@contextlib.contextmanager
+def _serve_requests(handle_request, *, count=1):
+    """Run the daemon's connection handler on a private Unix socket."""
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        socket_path = os.path.join(tmpdir, "daemon.sock")
+        listener.settimeout(5)
+        listener.bind(socket_path)
+        listener.listen(1)
+
+        def serve():
+            for _ in range(count):
+                conn, _ = listener.accept()
+                with conn:
+                    conn.settimeout(5)
+                    handle_request(conn)
+
+        daemon = executor.submit(serve)
+        yield socket_path
+        daemon.result(timeout=5)
 
 
 class TestProtocolFraming(CustomTestCase):
@@ -624,7 +651,16 @@ class TestDaemonProtocolVersion(CustomTestCase):
         # Test the real socket handler without model or GPU setup.
         self.daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
         self.daemon.gpu_id = 0
-        self.daemon.config = _make_message()
+        spec = _make_load_spec()
+        self.daemon.config = msgspec.to_builtins(spec)
+        self.daemon.manifest = SnapshotManifest(
+            version="v1",
+            spec_digest=spec.digest(),
+            storages={},
+            load_diff=b"ipc-tensors-v1",
+            attestation=b"",
+            source={"transport_backend": TORCH_IPC_BACKEND},
+        )
         self.daemon.state_entries = {}
         self.daemon.preloaded_weights_bytes = 0
         backend = TorchIpcTransportBackend()
@@ -658,6 +694,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
                 {
                     "type": "fetch_state",
                     "protocol_version": version,
+                    "version": "v1",
                     "config": self.daemon.config,
                 },
             )
@@ -671,6 +708,24 @@ class TestDaemonProtocolVersion(CustomTestCase):
         self.assertEqual(response["config"], self.daemon.config)
         self.assertEqual(response["entries"], {})
         self.daemon.transport_backend.send_fetch_state_response.assert_called_once()
+
+    def test_lookup_does_not_transfer_weights_and_fetch_requires_that_version(self):
+        request = {"protocol_version": PROTOCOL_VERSION, "config": self.daemon.config}
+        response = self._exchange({"type": "lookup", **request})
+        manifest = msgspec.msgpack.decode(response["manifest"], type=SnapshotManifest)
+        self.assertEqual(manifest, self.daemon.manifest)
+        self.assertNotIn("entries", response)
+        # A new daemon may have replaced the first between lookup and fetch.
+        self.daemon.manifest = msgspec.structs.replace(manifest, version="v2")
+        for version in (None, manifest.version):
+            with self.subTest(version=version):
+                response = self._exchange(
+                    {"type": "fetch_state", "version": version, **request}
+                )
+                self.assertEqual(response["status"], "error")
+                self.assertIn("version", response["message"])
+                self.assertNotIn("entries", response)
+        self.daemon.transport_backend.send_fetch_state_response.assert_not_called()
 
     def test_rocm_bf16_moe_mismatch_precedes_weight_transfer(self):
         from sglang.srt.layers.moe import MoeRunnerBackend
@@ -705,6 +760,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
                         {
                             "type": "fetch_state",
                             "protocol_version": PROTOCOL_VERSION,
+                            "version": "v1",
                             "config": msgspec.to_builtins(engine_config),
                         }
                     )
@@ -742,47 +798,18 @@ class TestDaemonProtocolVersion(CustomTestCase):
         self.assertEqual(layouts, {"row_major"})
 
     def _loader_fetch(self, handle_request=None, error=None):
-        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
-        from sglang.srt.weight_cache import ipc_loader
-
-        with (
-            tempfile.TemporaryDirectory() as tmpdir,
-            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
-        ):
-            socket_path = os.path.join(tmpdir, "daemon.sock")
-            listener.settimeout(5)
-            listener.bind(socket_path)
-            listener.listen(1)
-
-            def serve_client():
-                conn, _ = listener.accept()
-                with conn:
-                    conn.settimeout(5)
-                    (handle_request or self.daemon._handle_connection)(conn)
-
-            loader = ipc_loader.WeightCacheModelLoader(
-                load_config=LoadConfig(load_format=LoadFormat.IPC_CACHE),
-                socket_path=socket_path,
+        spec = _make_load_spec()
+        with _serve_requests(handle_request or self.daemon._handle_connection) as path:
+            if error is not None:
+                with self.assertRaisesRegex(RuntimeError, error):
+                    ipc_loader._request(
+                        path, spec=spec, transport=AUTO_BACKEND, version="v1"
+                    )
+                return None
+            response, _ = ipc_loader._request(
+                path, spec=spec, transport=AUTO_BACKEND, version="v1"
             )
-            model_config = _model_config()
-            device_config = SimpleNamespace(device=torch.device("cpu"))
-            # The engine builds the daemon's LoadSpec (_make_message) itself.
-            with (
-                ThreadPoolExecutor(max_workers=1) as executor,
-                _runtime_context(),
-                mock.patch.object(
-                    ipc_loader, "path_checkpoint_id", return_value="rev1"
-                ),
-            ):
-                daemon = executor.submit(serve_client)
-                if error is None:
-                    response = loader._fetch_from_cache(model_config, device_config)
-                else:
-                    with self.assertRaisesRegex(RuntimeError, error):
-                        loader._fetch_from_cache(model_config, device_config)
-                    response = None
-                daemon.result(timeout=5)
-        return response
+            return response
 
     def test_loader_fetches_from_the_daemon(self):
         response = self._loader_fetch()
@@ -790,36 +817,44 @@ class TestDaemonProtocolVersion(CustomTestCase):
         self.assertEqual(response["transport_backend"], TORCH_IPC_BACKEND)
         self.daemon.transport_backend.send_fetch_state_response.assert_called_once()
 
+    def test_client_rejects_a_different_shard_even_on_ok(self):
+        def wrong_shard(conn):
+            self.assertEqual(recv_msg(conn)["type"], "handshake")
+            send_msg(
+                conn,
+                {
+                    "status": "ok",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "publication_id": "v1",
+                },
+            )
+            fetch = recv_msg(conn)
+            send_msg(
+                conn,
+                {
+                    "status": "ok",
+                    "config": {**fetch["config"], "tp_rank": 1},
+                    "transport_backend": TORCH_IPC_BACKEND,
+                    "entries": {},
+                },
+            )
+
+        self._loader_fetch(wrong_shard, error="Daemon config mismatch.*'tp_rank'")
+
     @contextlib.contextmanager
-    def _collective_client(self):
+    def _collective_client(self, count=1):
         group = mock.Mock(world_size=2, ranks=[0, 1])
         group.all_gather_object.side_effect = lambda local: [local, local]
-        loader = WeightCacheModelLoader(
-            LoadConfig(load_format=LoadFormat.IPC_CACHE, load_group=group)
-        )
-        self.daemon.publication_id = "v1"
-        handlers = []
 
         def serve(conn):
-            # A client rejecting a replacement daemon closes after the handshake.
-            with conn, contextlib.suppress(ConnectionError):
+            # A replacement daemon loses the client after the handshake.
+            with contextlib.suppress(ConnectionError):
                 self.daemon._handle_connection(conn)
 
-        def connect(_):
-            client, server = socket.socketpair()
-            client.settimeout(5)
-            server.settimeout(5)
-            handlers.append(executor.submit(serve, server))
-            return client
-
         with (
-            ThreadPoolExecutor(max_workers=1) as executor,
+            _serve_requests(serve, count=count) as path,
             _runtime_context(),
-            mock.patch(
-                "sglang.srt.weight_cache.ipc_loader.path_checkpoint_id",
-                return_value="rev1",
-            ),
-            mock.patch.object(loader, "_connect_to_daemon", side_effect=connect),
+            mock.patch.object(ipc_loader, "path_checkpoint_id", return_value="rev1"),
             mock.patch(
                 "sglang.srt.model_loader.loader.get_model_architecture",
                 return_value=(torch.nn.Module, "Tiny"),
@@ -827,22 +862,25 @@ class TestDaemonProtocolVersion(CustomTestCase):
             mock.patch.object(torch.distributed, "get_backend", return_value="gloo"),
             mock.patch.object(torch.distributed, "monitored_barrier"),
         ):
-            yield loader, group, SimpleNamespace(device=torch.device("cpu"))
-            for handler in handlers:
-                handler.result(timeout=5)
+            loader = WeightCacheModelLoader(
+                LoadConfig(load_format=LoadFormat.IPC_CACHE, load_group=group),
+                socket_path=path,
+            )
+            yield loader, group, DeviceConfig("cpu")
 
     def test_only_a_unanimous_publication_fetches_handles(self):
-        with self._collective_client() as (loader, group, device):
+        with self._collective_client(count=3) as (loader, group, device):
             result, _, _ = loader._prepare_load(group, _model_config(), device)
             self.assertEqual(result["config"], self.daemon.config)
             # Replay the peer's v1 lookup while this rank sees v2 or a miss.
             peer = group.all_gather_object.call_args_list[0].args[0]
             group.all_gather_object.side_effect = lambda local: [local, peer]
-            self.daemon.publication_id = "v2"
+            self.daemon.manifest = msgspec.structs.replace(
+                self.daemon.manifest, version="v2"
+            )
             for missing in (False, True):
                 if missing:
-                    loader._connect_to_daemon.side_effect = None
-                    loader._connect_to_daemon.return_value = None
+                    loader.socket_path += ".missing"
                 with (
                     self.subTest(missing=missing),
                     self.assertRaisesRegex(RuntimeError, "conflicting agreement"),
@@ -852,10 +890,12 @@ class TestDaemonProtocolVersion(CustomTestCase):
 
     def test_daemon_replaced_after_agreement_sends_no_handles(self):
         def restart(local):
-            self.daemon.publication_id = "v2"
+            self.daemon.manifest = msgspec.structs.replace(
+                self.daemon.manifest, version="v2"
+            )
             return [local, local]
 
-        with self._collective_client() as (loader, group, device):
+        with self._collective_client(count=2) as (loader, group, device):
             group.all_gather_object.side_effect = restart
             previous = loader._transport_backend = mock.Mock()
             with self.assertRaisesRegex(
@@ -867,12 +907,12 @@ class TestDaemonProtocolVersion(CustomTestCase):
 
     def test_only_client_mode_falls_back_on_a_unanimous_miss(self):
         with (
-            self._collective_client() as (loader, group, device),
-            mock.patch.object(loader, "_connect_to_daemon", return_value=None),
+            self._collective_client(count=0) as (loader, group, device),
             mock.patch.object(
                 DefaultModelLoader, "load_model", return_value="raw"
             ) as raw,
         ):
+            loader.socket_path += ".missing"
             args = dict(model_config=_model_config(), device_config=device)
             self.assertEqual(loader.load_model(**args), "raw")
             loader.weight_cache_mode = "daemon"
@@ -882,7 +922,6 @@ class TestDaemonProtocolVersion(CustomTestCase):
 
     def test_loader_sends_rocm_weight_fingerprint_before_mapping(self):
         from sglang.srt.layers.quantization import unquant
-        from sglang.srt.weight_cache import ipc_loader
 
         for rocm, announced, served, error in (
             (True, VMM_FD_BACKEND, VMM_FD_BACKEND, None),
@@ -911,7 +950,11 @@ class TestDaemonProtocolVersion(CustomTestCase):
                     def handle_request(conn):
                         handshake = recv_msg(conn)
                         self.assertEqual(handshake["type"], "handshake")
-                        reply = {"status": "ok", "protocol_version": PROTOCOL_VERSION}
+                        reply = {
+                            "status": "ok",
+                            "protocol_version": PROTOCOL_VERSION,
+                            "publication_id": "v1",
+                        }
                         if announced is not None:
                             reply["transport_backend"] = announced
                         send_msg(conn, reply)
@@ -919,22 +962,27 @@ class TestDaemonProtocolVersion(CustomTestCase):
                         self.assertEqual(
                             fetch["config"]["rocm_moe_weight_layout"], expected_layout
                         )
-                        send_msg(conn, {"status": "ok", "transport_backend": served})
+                        send_msg(
+                            conn,
+                            {
+                                "status": "ok",
+                                "transport_backend": served,
+                                "config": fetch["config"],
+                                "entries": {},
+                            },
+                        )
 
                     response = self._loader_fetch(handle_request, error)
                     if error is None:
                         self.assertEqual(response["transport_backend"], served)
-                        self.assertEqual(
-                            choose_backend.call_args_list,
-                            [mock.call(TORCH_IPC_BACKEND), mock.call(served)],
-                        )
+                        choose_backend.assert_called_once_with(served)
                         backend.recv_fetch_state_response.assert_called_once()
                     else:
-                        choose_backend.assert_called_once_with(TORCH_IPC_BACKEND)
+                        choose_backend.assert_not_called()
                         backend.recv_fetch_state_response.assert_not_called()
 
     def test_invalid_client_version_is_rejected_before_config_parse(self):
-        for request_type in ("handshake", "fetch_state"):
+        for request_type in ("handshake", "lookup", "fetch_state"):
             for version in (None, 0, PROTOCOL_VERSION + 1, "1", True, 1.0):
                 with self.subTest(request_type=request_type, version=version):
                     # No config: a version check after config access would fail.
@@ -1008,6 +1056,7 @@ class TestLoadSpecMismatches(CustomTestCase):
         daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
         daemon.gpu_id = 0
         daemon.config = _make_message()
+        daemon.manifest = SimpleNamespace(version="v1")
         daemon.state_entries = {}
         daemon.preloaded_weights_bytes = 0
         daemon.transport_backend = mock.Mock(name="torch_ipc")
@@ -1023,6 +1072,7 @@ class TestLoadSpecMismatches(CustomTestCase):
                         {
                             "type": "fetch_state",
                             "protocol_version": PROTOCOL_VERSION,
+                            "version": "v1",
                             "config": engine_config,
                         },
                     )
@@ -1056,6 +1106,7 @@ class TestEngineFetchesFromTheDaemon(CustomTestCase):
         daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
         daemon.gpu_id = 0
         daemon.config = msgspec.to_builtins(msgspec.structs.replace(spec, **overrides))
+        daemon.manifest = SimpleNamespace(version="v1")
         daemon.state_entries = {}
         daemon.preloaded_weights_bytes = 0
         daemon.transport_backend = TorchIpcTransportBackend()
@@ -1063,36 +1114,23 @@ class TestEngineFetchesFromTheDaemon(CustomTestCase):
 
     def _fetch(self, daemon, *, model_config=None):
         model_config = model_config or _model_config()
-        loader = WeightCacheModelLoader(LoadConfig(load_format=LoadFormat.IPC_CACHE))
-        with tempfile.TemporaryDirectory() as tmp:
-            loader.socket_path = os.path.join(tmp, "daemon.sock")
-            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            server.bind(loader.socket_path)
-            server.listen(1)
-            server.settimeout(10)  # a fetch that never connects ends the thread
-
-            def serve():
-                conn, _ = server.accept()
-                with conn:
-                    daemon._handle_connection(conn)
-
-            thread = threading.Thread(target=serve, daemon=True)
-            thread.start()
-            try:
-                # The engine keeps its --load-format published; only its
-                # LoadConfig is switched to IPC_CACHE.
-                with _runtime_context(
-                    model_path=model_config.model_path,
-                    revision=model_config.revision,
-                    load_format=LoadFormat.AUTO.value,
-                ):
-                    return loader._fetch_from_cache(
-                        model_config,
-                        SimpleNamespace(device=torch.device("cpu")),
-                    )
-            finally:
-                thread.join(10)
-                server.close()
+        # The engine keeps its --load-format published; only its
+        # LoadConfig is switched to IPC_CACHE.
+        with _runtime_context(
+            model_path=model_config.model_path,
+            revision=model_config.revision,
+            load_format=LoadFormat.AUTO.value,
+        ):
+            spec = build_load_spec(
+                model_config,
+                checkpoint_id=path_checkpoint_id(),
+                device=torch.device("cpu"),
+            )
+        with _serve_requests(daemon._handle_connection) as path:
+            response, _ = ipc_loader._request(
+                path, spec=spec, transport=AUTO_BACKEND, version=daemon.manifest.version
+            )
+            return response
 
     def test_a_matching_daemon_serves_the_engine(self):
         daemon = self._daemon()
@@ -1583,46 +1621,29 @@ class TestSharedWeightsRefuseInPlaceWriters(CustomTestCase):
 
 class TestLoaderProtocolVersion(CustomTestCase):
     def test_old_daemon_does_not_trigger_a_disk_fallback(self):
-        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
-        from sglang.srt.weight_cache.ipc_loader import WeightCacheModelLoader
-
-        def reply_as_old_daemon(listener):
-            conn, _ = listener.accept()
-            with conn:
-                conn.settimeout(5)
-                self.assertEqual(recv_msg(conn)["type"], "handshake")
-                send_msg(
-                    conn,
-                    {"status": "error", "message": "Unknown request type: handshake"},
-                )
+        def reply_as_old_daemon(conn):
+            self.assertEqual(recv_msg(conn)["type"], "handshake")
+            send_msg(
+                conn, {"status": "error", "message": "Unknown request type: handshake"}
+            )
 
         for mode in ("client", "daemon"):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmpdir:
-                socket_path = os.path.join(tmpdir, "daemon.sock")
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-                    listener.settimeout(5)
-                    listener.bind(socket_path)
-                    listener.listen(1)
-                    loader = WeightCacheModelLoader(
-                        load_config=LoadConfig(load_format=LoadFormat.IPC_CACHE),
-                        socket_path=socket_path,
-                        weight_cache_mode=mode,
+            with (
+                self.subTest(mode=mode),
+                _runtime_context(tp_size=1),
+                _serve_requests(reply_as_old_daemon) as path,
+            ):
+                loader = WeightCacheModelLoader(
+                    LoadConfig(load_format=LoadFormat.IPC_CACHE),
+                    socket_path=path,
+                    weight_cache_mode=mode,
+                )
+                with self.assertRaisesRegex(
+                    ProtocolVersionError, "protocol version mismatch"
+                ):
+                    loader.load_model(
+                        model_config=_model_config(), device_config=DeviceConfig("cpu")
                     )
-                    with (
-                        ThreadPoolExecutor(max_workers=1) as executor,
-                        mock.patch.object(loader, "_fallback_load") as fallback,
-                        mock.patch(
-                            "sglang.srt.weight_cache.ipc_loader.build_load_spec"
-                        ) as build_load_spec,
-                    ):
-                        daemon = executor.submit(reply_as_old_daemon, listener)
-                        with self.assertRaises(ProtocolVersionError):
-                            loader.load_model(
-                                model_config=_model_config(), device_config=None
-                            )
-                        daemon.result(timeout=5)
-                    fallback.assert_not_called()
-                    build_load_spec.assert_not_called()
 
 
 if __name__ == "__main__":

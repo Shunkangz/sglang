@@ -896,6 +896,7 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
             "type": "fetch_state",
             "protocol_version": PROTOCOL_VERSION,
             "config": _CACHE_CONFIG,
+            "version": self.daemon.manifest.version,
         }
         send_msg(client_sock, request)
         if break_off == "after_request":

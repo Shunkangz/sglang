@@ -192,7 +192,8 @@ def check_ipc_quant_support(
 
 
 MAX_MSG_SIZE = 256 * 1024 * 1024  # 256 MiB
-PROTOCOL_VERSION = 2
+# v3 separates read-only snapshot lookup from a version-pinned handle transfer.
+PROTOCOL_VERSION = 3
 
 
 class ProtocolVersionError(RuntimeError):

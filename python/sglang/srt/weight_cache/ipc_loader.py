@@ -10,6 +10,7 @@ vmm_fd the engine's own mappings keep the weights valid.
 import logging
 import os
 import signal
+import socket
 import stat
 import threading
 import time
@@ -39,7 +40,7 @@ from .protocol import (
     resolve_cache_quantization,
     send_msg,
 )
-from .schema import SnapshotManifest
+from .schema import LoadSpec, SnapshotManifest
 from .snapshot_loader import Exported, SnapshotLoader
 from .transport import (
     AUTO_BACKEND,
@@ -73,6 +74,80 @@ _LOADED_MODEL_TRANSPORTS: List[WeightCacheTransportBackend] = []
 # This wire format carries the existing daemon's named tensors. It cannot
 # describe arbitrary post-load Python state or attest to raw-load equivalence.
 _IPC_FORMAT = b"ipc-tensors-v1"
+
+
+def _request(
+    socket_path: str, *, spec: LoadSpec, transport: str, version: Optional[str] = None
+) -> Optional[tuple[dict, Optional[WeightCacheTransportBackend]]]:
+    """Lookup only metadata, or transfer exactly the selected version.
+
+    Only a missing socket is a miss. Refused connections, unsafe socket nodes,
+    incompatible daemons and failed transfers must never trigger a disk load.
+    """
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(30)
+        try:
+            st = os.lstat(socket_path)
+            if not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.getuid():
+                raise RuntimeError(
+                    f"Refusing to connect: {socket_path} is not a socket owned by this user."
+                )
+            sock.connect(socket_path)
+        except FileNotFoundError:
+            return None
+        except ConnectionRefusedError as exc:
+            raise RuntimeError(
+                f"Daemon socket exists at {socket_path} but refused the connection."
+            ) from exc
+
+        announced = handshake_with_daemon(sock, expected_publication=version)
+        config = msgspec.to_builtins(spec)
+        send_msg(
+            sock,
+            {
+                "type": "lookup" if version is None else "fetch_state",
+                "protocol_version": PROTOCOL_VERSION,
+                "config": config,
+                "version": version,
+            },
+        )
+        result = recv_msg(sock)
+        status = result.get("status")
+        if status not in ("ok", "mismatch"):
+            raise RuntimeError(f"Daemon error: {result.get('message')}")
+        remote = result["daemon_config" if status == "mismatch" else "config"]
+        mismatches = load_spec_mismatches(remote, config)
+        if status == "mismatch" or mismatches:
+            raise RuntimeError(
+                f"Daemon config mismatch, field: (daemon, engine): {mismatches}"
+            )
+
+        served = result["transport_backend"]
+        check_served_transport(transport, served)
+        if announced is not None and announced != served:
+            raise RuntimeError(
+                f"Weight cache daemon announced {announced!r} but served {served!r}."
+            )
+        if (
+            announced is None
+            and served == VMM_FD_BACKEND
+            and not spec.quant_method
+            and current_platform.is_rocm()
+        ):
+            raise RuntimeError(
+                "HIP vmm_fd requires a daemon that advertises its transport "
+                "to verify the unquantized weight layout. Upgrade the daemon."
+            )
+        check_hip_vmm_support(served, spec.quant_method)
+        if version is None:
+            return result, None
+
+        backend = get_client_transport_backend(served)
+        try:
+            return backend.recv_fetch_state_response(sock, result), backend
+        except BaseException:
+            backend.close()
+            raise
 
 
 def _named_buffers(model: nn.Module):
@@ -320,81 +395,68 @@ class WeightCacheModelLoader(BaseModelLoader):
         return model
 
     def _prepare_load(self, group, model_config, device_config):
-        """Choose a publication before requesting handles, then prepare the local model."""
-        collective = group is not None and group.world_size > 1
-        spec, publication = None, None
+        """Agree on publication, format and transport before requesting handles."""
         try:
-            # Check quantization even on a miss. Keep the single-rank fast path
-            # on its original connection, with the handshake before spec creation.
             method, config = resolve_cache_quantization(model_config)
             check_ipc_quant_support(method, config, where="client")
-            if collective:
-                spec = self._build_spec(model_config, device_config)
-                publication, backend = self._query_publication(spec, device_config)
-                if publication is None and self.weight_cache_mode == "daemon":
-                    raise RuntimeError(f"Required daemon missing at {self.socket_path}")
-                agree = msgspec.msgpack.encode(
-                    (
-                        spec.digest(include_rank=False),
-                        publication,
-                        backend,
-                        self.weight_cache_mode,
-                        load_format_identity(self._fallback_load_format),
-                    )
+            spec = build_load_spec(
+                model_config,
+                checkpoint_id=path_checkpoint_id(),
+                device=device_config.device,
+                draft_model_idx=self.load_config.draft_model_idx,
+            )
+            if self.socket_path is None:
+                self.socket_path = get_socket_path(
+                    current_platform.get_device_uuid(int(device_config.gpu_id))
                 )
+            lookup = _request(
+                self.socket_path, spec=spec, transport=self.weight_cache_transport
+            )
+            publication, backend = None, None
+            if lookup is None:
+                if self.weight_cache_mode == "daemon":
+                    raise RuntimeError(f"Required daemon missing at {self.socket_path}")
+            else:
+                reply, _ = lookup
+                manifest = msgspec.msgpack.decode(
+                    reply["manifest"], type=SnapshotManifest
+                )
+                if manifest.spec_digest != spec.digest() or not manifest.version:
+                    raise RuntimeError("Invalid IPC snapshot manifest")
+                publication = manifest.version
+                backend = reply["transport_backend"]
+                if manifest.source["transport_backend"] != backend:
+                    raise RuntimeError("IPC manifest and daemon transport disagree")
+            agree = msgspec.msgpack.encode(
+                (
+                    spec.digest(include_rank=False),
+                    publication,
+                    backend,
+                    self.weight_cache_mode,
+                    load_format_identity(self._fallback_load_format),
+                )
+            )
         except Exception as exc:
-            if collective:
+            if group is not None and group.world_size > 1:
                 sync_ranks(group=group, message=RankMessage(error=repr(exc)))
             raise
-        if collective:
-            sync_ranks(group=group, message=RankMessage(agree=agree))
-            if publication is None:
-                return None
-
+        sync_ranks(group=group, message=RankMessage(agree=agree))
+        if publication is None:
+            return None
         previous = self._transport_backend
         try:
             with sync_result(group=group):
-                result = self._fetch_from_cache(
-                    model_config, device_config, spec=spec, publication=publication
+                response = _request(
+                    self.socket_path, spec=spec, transport=backend, version=publication
                 )
-                if result is None:
-                    if publication is not None:
-                        raise RuntimeError(
-                            "Weight cache daemon disappeared after lookup"
-                        )
-                    return None
+                if response is None:
+                    raise RuntimeError("Weight cache daemon disappeared after lookup")
+                result, self._transport_backend = response
                 return self._prepare_install(model_config, result)
         except BaseException:
-            # An earlier successful load can still own the previous mappings.
             if self._transport_backend is not previous:
                 self._transport_backend.close()
             raise
-
-    def _query_publication(self, spec, device_config):
-        sock = self._connect_to_daemon(device_config)
-        if sock is None:
-            return None, None
-        # Each daemon serves one connection at a time. Holding the socket
-        # across a collective could deadlock two engines loading concurrently.
-        with sock:
-            backend = handshake_with_daemon(sock)
-            send_msg(sock, {"type": "query_config"})
-            reply = recv_msg(sock)
-        publication = reply.get("publication_id")
-        if (
-            reply.get("status") != "ok"
-            or not isinstance(publication, str)
-            or not publication
-        ):
-            raise RuntimeError(
-                "Multi-rank loading requires a daemon with a publication ID"
-            )
-        mismatches = load_spec_mismatches(reply["config"], msgspec.to_builtins(spec))
-        if mismatches:
-            raise RuntimeError(f"Daemon config mismatch: {mismatches}")
-        check_served_transport(self.weight_cache_transport, backend)
-        check_hip_vmm_support(backend, spec.quant_method)
-        return publication, backend
 
     def _prepare_install(self, model_config, cache_data):
         from sglang.srt.model_loader.loader import _get_quantization_config
@@ -699,142 +761,6 @@ class WeightCacheModelLoader(BaseModelLoader):
         )
 
         return model
-
-    def _connect_to_daemon(self, device_config):
-        """Return None only for an absent socket. All other errors are fatal."""
-        import socket as socket_mod
-
-        if self.socket_path is None:
-            device_uuid = current_platform.get_device_uuid(int(device_config.gpu_id))
-            self.socket_path = get_socket_path(device_uuid)
-
-        # Only connect to a real socket node owned by us: reject a symlink, a
-        # plain file, or another user's socket planted at this /tmp path. An
-        # absent socket means no daemon -> fall back to disk (return None).
-        try:
-            st = os.lstat(self.socket_path)
-        except FileNotFoundError:
-            logger.info(
-                f"[WeightCacheModelLoader] Daemon socket not found at "
-                f"{self.socket_path}."
-            )
-            return None
-        if not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.getuid():
-            raise RuntimeError(
-                f"[WeightCacheModelLoader] Refusing to connect: "
-                f"{self.socket_path} is not a socket owned by this user."
-            )
-
-        sock = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
-        try:
-            sock.settimeout(30)
-            sock.connect(self.socket_path)
-        except FileNotFoundError:
-            # Raced: socket removed between lstat and connect -> treat as absent.
-            sock.close()
-            return None
-        except ConnectionRefusedError:
-            sock.close()
-            raise RuntimeError(
-                f"[WeightCacheModelLoader] Daemon socket exists at "
-                f"{self.socket_path} but refused the connection. The daemon may "
-                f"have crashed after creating the socket. Check daemon logs."
-            )
-        except Exception as e:
-            sock.close()
-            raise RuntimeError(
-                f"[WeightCacheModelLoader] Failed to connect to daemon at "
-                f"{self.socket_path}: {e}"
-            ) from e
-
-        return sock
-
-    def _build_spec(self, model_config, device_config):
-        return build_load_spec(
-            model_config,
-            checkpoint_id=path_checkpoint_id(),
-            device=device_config.device,
-            draft_model_idx=self.load_config.draft_model_idx,
-        )
-
-    def _fetch_from_cache(
-        self, model_config, device_config, *, spec=None, publication=None
-    ) -> Optional[dict]:
-        sock = self._connect_to_daemon(device_config)
-        if sock is None:
-            return None
-        try:
-            announced_transport = handshake_with_daemon(
-                sock, expected_publication=publication
-            )
-            if spec is None:
-                spec = self._build_spec(model_config, device_config)
-
-            logger.info(
-                f"[WeightCacheModelLoader] Requesting weights from daemon at "
-                f"{self.socket_path} with config: "
-                f"model={spec.checkpoint_id}, "
-                f"arch={spec.model_arch}, "
-                f"tp={spec.tp_size}/{spec.tp_rank}, "
-                f"quant={spec.quant_method}, "
-                f"dtype={spec.dtype}"
-            )
-
-            engine_config = msgspec.to_builtins(spec)
-            send_msg(
-                sock,
-                {
-                    "type": "fetch_state",
-                    "protocol_version": PROTOCOL_VERSION,
-                    "config": engine_config,
-                },
-            )
-            result = recv_msg(sock)
-
-            if result.get("status") == "mismatch":
-                mismatches = load_spec_mismatches(
-                    result["daemon_config"], engine_config
-                )
-                raise RuntimeError(
-                    f"[WeightCacheModelLoader] Daemon config mismatch, "
-                    f"field: (daemon, engine): {mismatches}"
-                )
-            if result.get("status") != "ok":
-                raise RuntimeError(
-                    f"[WeightCacheModelLoader] Daemon error: {result.get('message')}"
-                )
-
-            backend_name = result.get("transport_backend", TORCH_IPC_BACKEND)
-            check_served_transport(self.weight_cache_transport, backend_name)
-            if announced_transport is not None and announced_transport != backend_name:
-                raise RuntimeError(
-                    f"Weight cache daemon announced {announced_transport!r} "
-                    f"but served {backend_name!r}."
-                )
-            if (
-                announced_transport is None
-                and backend_name == VMM_FD_BACKEND
-                and not spec.quant_method
-                and current_platform.is_rocm()
-            ):
-                raise RuntimeError(
-                    "HIP vmm_fd requires a daemon that advertises its transport "
-                    "to verify the unquantized weight layout. Upgrade the daemon."
-                )
-            check_hip_vmm_support(backend_name, spec.quant_method)
-            self._transport_backend = get_client_transport_backend(backend_name)
-            result = self._transport_backend.recv_fetch_state_response(sock, result)
-            return result
-
-        except RuntimeError:
-            raise
-        except Exception as e:
-            raise RuntimeError(
-                f"[WeightCacheModelLoader] Error communicating with daemon at "
-                f"{self.socket_path}: {e}"
-            ) from e
-        finally:
-            sock.close()
 
     def _fallback_load(self, model_config, device_config) -> nn.Module:
         """Fall back to DefaultModelLoader for disk-based loading."""

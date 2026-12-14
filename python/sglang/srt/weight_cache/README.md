@@ -25,9 +25,10 @@ ranks to the group leader.
 
 In IPC client mode, every rank must find the same daemon publication or every
 rank must miss. Only a unanimous miss permits a disk load. Daemon mode requires
-a hit. Multi-rank clients require daemons that advertise a publication ID and
-check that ID again on the fetch connection. Restart older daemons before
-attaching a multi-rank client.
+a hit. Protocol v3 clients use a read-only
+lookup on every rank before fetching handles. The daemon checks the selected
+snapshot version again on the fetch connection. Upgrade the engine and daemon
+together and restart the daemon before attaching a v3 client.
 
 A snapshot source can veto a raw fallback before any weight transfer. Once a
 fetch starts, a failure stops the load. Errors inside a raw loader or NCCL

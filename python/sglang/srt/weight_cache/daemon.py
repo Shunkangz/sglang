@@ -7,8 +7,8 @@ Each GPU runs one daemon process for its TP rank. The daemon:
 2. Exports every parameter/buffer through the selected transport
    (--weight-cache-transport): CUDA IPC handles (torch_ipc), or CUDA VMM
    allocations shared as file descriptors (vmm_fd)
-3. Serves transport entries over a Unix socket to requesting engine processes
-4. Serves only an engine whose LoadSpec equals its own
+3. Publishes a common snapshot version across the daemon ranks
+4. Serves a manifest on lookup and handles only for the exact version and LoadSpec
 
 Usage:
     # Single-node: launch all TP rank daemons with a single command:
@@ -198,8 +198,6 @@ class WeightCacheDaemon:
     file descriptors (vmm_fd).
     """
 
-    publication_id: Optional[str] = None
-
     def __init__(
         self,
         server_args: "ServerArgs",
@@ -310,7 +308,6 @@ class WeightCacheDaemon:
         self._sync_publication(message)
 
         self.manifest = loader.publish_snapshot()
-        self.publication_id = self.manifest.version
         self.state_entries = loader.publisher.entries
         if self.transport_name == VMM_FD_BACKEND:
             # The packed weights live in cuMemCreate allocations, which the
@@ -637,12 +634,12 @@ class WeightCacheDaemon:
                         "status": "ok",
                         "protocol_version": PROTOCOL_VERSION,
                         "transport_backend": self.transport_backend.name,
-                        "publication_id": self.publication_id,
+                        "publication_id": self.manifest.version,
                     },
                 )
                 req = recv_msg(conn)
 
-            if req.get("type") == "fetch_state":
+            if req.get("type") in ("lookup", "fetch_state"):
                 # Reject legacy clients before they reach config or IPC handling.
                 check_protocol_version(req.get("protocol_version"))
         except ProtocolVersionError as e:
@@ -663,12 +660,12 @@ class WeightCacheDaemon:
                 {
                     "status": "ok",
                     "config": self.config,
-                    "publication_id": self.publication_id,
+                    "publication_id": self.manifest.version,
                 },
             )
 
-        elif req.get("type") == "fetch_state":
-            # Client requests full state with IPC handles
+        elif req.get("type") in ("lookup", "fetch_state"):
+            # Check the spec on both connections before exposing any handles.
             # (daemon, engine) value of every field that differs.
             mismatches = load_spec_mismatches(self.config, req["config"])
             if mismatches:
@@ -677,6 +674,29 @@ class WeightCacheDaemon:
                     f"Config mismatch: {mismatches}"
                 )
                 send_msg(conn, {"status": "mismatch", "daemon_config": self.config})
+                return
+
+            if req["type"] == "lookup":
+                send_msg(
+                    conn,
+                    {
+                        "status": "ok",
+                        "config": self.config,
+                        "manifest": msgspec.msgpack.encode(self.manifest),
+                        "transport_backend": self.transport_backend.name,
+                        "pid": os.getpid(),
+                    },
+                )
+                return
+
+            if req.get("version") != self.manifest.version:
+                send_msg(
+                    conn,
+                    {
+                        "status": "error",
+                        "message": "IPC snapshot version changed since lookup",
+                    },
+                )
                 return
 
             logger.info(

@@ -306,7 +306,7 @@ class TestDaemonEntryPoint(CustomTestCase):
             daemon.run_weight_cache_daemon(
                 server_args, gpu_id=2, tp_rank=rank, pp_rank=0
             )
-        return factory.return_value.publication_id
+        return factory.return_value.manifest.version
 
     def test_release_between_votes_and_one_publication_id_across_shards(self):
         publication = self._run()
