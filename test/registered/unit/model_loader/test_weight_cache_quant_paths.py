@@ -207,7 +207,9 @@ class TestModelOptCheckpointLoader(_CheckpointCase):
                     )
                     self.assertIsInstance(loader, WeightCacheModelLoader)
                     self.assertEqual(loader.weight_cache_mode, mode)
-                    self.assertEqual(loader._fallback_load_format, LoadFormat.AUTO)
+                    self.assertEqual(
+                        loader.load_config.fallback_load_format, LoadFormat.AUTO
+                    )
                     self.assertEqual(
                         loader.socket_path, load_config.weight_cache_socket
                     )
@@ -219,45 +221,26 @@ class TestModelOptCheckpointLoader(_CheckpointCase):
                 )
                 self.assertIs(type(disk), loader_mod.ModelOptModelLoader)
 
-    def test_nothing_modelopt_specific_is_skipped(self):
-        """A client bypasses ModelOptModelLoader, so for a pre-quantized
-        checkpoint that loader must stay DefaultModelLoader.load_model, which
-        the client's disk fallback runs."""
-        device_config = DeviceConfig("cpu")
+    def test_raw_fallback_uses_the_same_modelopt_loader_as_disk(self):
+        """The raw path must dispatch through the normal loader factory."""
         for case, path, model_config, _ in self._model_configs():
             with self.subTest(checkpoint=case):
-                calls = []
-
-                def default_load(loader, *, model_config, device_config):
-                    calls.append((type(loader), loader.load_config.load_format))
-                    return "model"
-
-                with mock.patch.object(
-                    loader_mod.DefaultModelLoader, "load_model", default_load
-                ):
-                    modelopt = loader_mod.ModelOptModelLoader(
-                        LoadConfig(load_format="auto")
-                    )
-                    self.assertEqual(
-                        modelopt.load_model(
-                            model_config=model_config, device_config=device_config
-                        ),
-                        "model",
-                    )
-                    client = loader_mod.get_model_loader(
-                        load_config=_engine_load_config("client"),
-                        model_config=model_config,
-                    )
-                    self.assertEqual(
-                        client._fallback_load(model_config, device_config), "model"
-                    )
-                self.assertEqual(
-                    calls,
-                    [
-                        (loader_mod.ModelOptModelLoader, LoadFormat.AUTO),
-                        (loader_mod.DefaultModelLoader, LoadFormat.AUTO),
-                    ],
+                model = torch.nn.Module()
+                client = loader_mod.get_model_loader(
+                    load_config=_engine_load_config("client"),
+                    model_config=model_config,
                 )
+                with mock.patch.object(
+                    loader_mod.ModelOptModelLoader, "load_model", return_value=model
+                ):
+                    loaded, exported = client._load_raw(
+                        model_config=model_config,
+                        device_config=DeviceConfig("cpu"),
+                        spec=None,
+                        raw_only="daemon absent",
+                    )
+                self.assertIs(loaded, model)
+                self.assertIsNone(exported)
 
     def test_modelopt_quantization_at_load_is_refused(self):
         """A client refuses a checkpoint that ModelOpt would quantize while

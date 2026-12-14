@@ -377,7 +377,7 @@ class WeightCacheDaemon:
         from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
         from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 
-        from .ipc_loader import _IpcSnapshotLoader
+        from .ipc_loader import WeightCacheModelLoader
 
         # Weight post-processing reads these process-wide kernel choices (such as
         # the AITER expert shuffle), so set them as the scheduler does before loading.
@@ -434,7 +434,7 @@ class WeightCacheDaemon:
         shared_experts = resolve_model_shared_experts(model_config, load_config)
         # The daemon always owns a fresh publication. Its original load
         # format selects the checkpoint loader inside SnapshotLoader.
-        loader = _IpcSnapshotLoader(
+        loader = WeightCacheModelLoader(
             dataclasses.replace(
                 load_config,
                 load_format=LoadFormat.IPC_CACHE,

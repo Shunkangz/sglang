@@ -38,6 +38,7 @@ from unittest import mock
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
+from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.utils import cuda_vmm_utils
 from sglang.srt.weight_cache import ipc_loader, snapshot_loader, transport
 from sglang.srt.weight_cache.daemon import WeightCacheDaemon
@@ -205,6 +206,26 @@ def _publish(daemon, *, preserve_aiter_shuffle=False):
     )
 
 
+def _load_snapshot(daemon, skeleton, backend):
+    """Use the real reader with the socket and driver replaced by host memory."""
+    loader = ipc_loader.WeightCacheModelLoader(
+        LoadConfig(load_format=LoadFormat.IPC_CACHE)
+    )
+    loader._transport = ipc_loader._IpcTransport()
+    manifest = daemon.manifest
+    refs = loader._prepare_install(skeleton=skeleton, manifest=manifest, spec=None)
+    response = {"entries": daemon.state_entries, "preloaded_weights_bytes": 0}
+    with mock.patch.object(ipc_loader, "_request", return_value=(response, backend)):
+        model, _, _ = loader._load_snapshot(
+            skeleton=skeleton,
+            constructed=refs,
+            spec=None,
+            manifest=manifest,
+            device_config=SimpleNamespace(device=CPU),
+        )
+    return model
+
+
 def _slot_key(entry):
     return entry["alloc_index"], entry["offset"], entry["storage_nbytes"]
 
@@ -310,6 +331,30 @@ class TestVmmPackPlan(CustomTestCase):
 class TestVmmExportAndImport(CustomTestCase):
     """Daemon export through the real backend and daemon code, the
     fetch_state exchange over a socketpair, then the engine-side import."""
+
+    def test_shared_module_and_buffer_views_stay_aliased_on_one_reader(self):
+        def model_on(device):
+            model = torch.nn.Module()
+            model.first = model.second = torch.nn.Module()
+            cache = torch.arange(8, device=device)
+            model.first.register_buffer("cache", cache, persistent=False)
+            model.register_buffer("odd", cache[1::2], persistent=False)
+            return model
+
+        backend = VmmFdTransportBackend(device=CPU, granularity=GRANULARITY)
+        self.addCleanup(backend.close)
+        daemon = _make_daemon(model_on(CPU), backend)
+        with (
+            _host_vmm(),
+            mock.patch.object(snapshot_loader, "_LOADED_SNAPSHOT_MAPPINGS", []),
+        ):
+            _publish(daemon)
+            self.assertEqual(set(daemon.state_entries), {"first.cache", "odd"})
+            model = _load_snapshot(daemon, model_on("meta"), backend)
+            model.odd[1] = 99
+            self.assertEqual(model.second.cache[3].item(), 99)
+            original = backend.import_tensor(daemon.state_entries["first.cache"])
+            self.assertEqual(original[3].item(), 3)
 
     def test_round_trip(self):
         torch.manual_seed(0)
@@ -430,8 +475,6 @@ class TestVmmExportAndImport(CustomTestCase):
         self.assertEqual(reservation.close_calls, 1)
 
     def test_aiter_bf16_shuffle_marker_survives_parameter_binding(self):
-        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
-
         def model_on(device):
             model = torch.nn.Module()
             for name in ("w13_weight", "w2_weight", "dense"):
@@ -446,13 +489,12 @@ class TestVmmExportAndImport(CustomTestCase):
         daemon = _make_daemon(owner, backend)
         del owner
 
-        loader = ipc_loader.WeightCacheModelLoader(
-            load_config=LoadConfig(load_format=LoadFormat.IPC_CACHE)
-        )
-        loader._transport_backend = backend
-        with _host_vmm():
+        with (
+            _host_vmm(),
+            mock.patch.object(snapshot_loader, "_LOADED_SNAPSHOT_MAPPINGS", []),
+        ):
             _publish(daemon, preserve_aiter_shuffle=True)
-            model = loader._bind_entries(model_on("meta"), daemon.state_entries)
+            model = _load_snapshot(daemon, model_on("meta"), backend)
         try:
             self.assertTrue(model.w13_weight.is_shuffled)
             self.assertFalse(hasattr(model.w2_weight, "is_shuffled"))
@@ -462,8 +504,29 @@ class TestVmmExportAndImport(CustomTestCase):
                     weight, torch.arange(4, dtype=torch.bfloat16)
                 )
         finally:
-            ipc_loader._LOADED_MODEL_TRANSPORTS.remove(backend)
             backend.close()
+
+    def test_block_fp8_dispatch_flag_survives_for_each_linear_layer(self):
+        """Qwen3 FP8 reads small_m_w8a16 on its first forward, including
+        when the daemon disabled the kernel for a particular projection."""
+        owner = _TinyModel()
+        owner.proj.small_m_w8a16 = False
+        owner.head.small_m_w8a16 = True
+        backend = VmmFdTransportBackend(device=CPU, granularity=GRANULARITY)
+        self.addCleanup(backend.close)
+        daemon = _make_daemon(owner, backend)
+        del owner
+        with (
+            _host_vmm(),
+            mock.patch.object(snapshot_loader, "_LOADED_SNAPSHOT_MAPPINGS", []),
+        ):
+            _publish(daemon)
+            with torch.device("meta"):
+                skeleton = _TinyModel()
+            model = _load_snapshot(daemon, skeleton, backend)
+        self.assertIs(model.proj.small_m_w8a16, False)
+        self.assertIs(model.head.small_m_w8a16, True)
+        self.assertFalse(hasattr(model.embed, "small_m_w8a16"))
 
     def test_cached_buffer_owner_is_released_before_packing(self):
         from sglang.srt.layers.rotary_embedding import factory
@@ -983,8 +1046,6 @@ class TestLoadedModelKeepsItsMappings(CustomTestCase):
         """The imported tensors do not own the transport's mappings, and a
         parameter can outlive the model object, so the loader must not release
         the mappings when the model goes away."""
-        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
-
         closed = []
 
         class _Recording(TorchIpcTransportBackend):
@@ -994,23 +1055,28 @@ class TestLoadedModelKeepsItsMappings(CustomTestCase):
             def close(self):
                 closed.append(self)
 
-        loader = ipc_loader.WeightCacheModelLoader(
-            load_config=LoadConfig(load_format=LoadFormat.IPC_CACHE)
+        daemon = _make_daemon(
+            torch.nn.Linear(2, 3, bias=False),
+            VmmFdTransportBackend(device=CPU, granularity=GRANULARITY),
         )
-        backend = loader._transport_backend = _Recording()
-        meta_model = torch.nn.Linear(2, 3, bias=False, device="meta")
-        model = loader._bind_entries(
-            meta_model, {"weight": {"shape": [3, 2], "is_param": True}}
-        )
-        weight = model.weight
-        del model, meta_model
-        gc.collect()
-        try:
+        backend = _Recording()
+        with (
+            _host_vmm(),
+            mock.patch.object(
+                snapshot_loader, "_LOADED_SNAPSHOT_MAPPINGS", []
+            ) as mappings,
+        ):
+            _publish(daemon)
+            self.addCleanup(daemon.transport_backend.close)
+            model = _load_snapshot(
+                daemon, torch.nn.Linear(2, 3, bias=False, device="meta"), backend
+            )
+            weight = model.weight
+            del model
+            gc.collect()
             self.assertEqual(closed, [])
-            self.assertIn(backend, ipc_loader._LOADED_MODEL_TRANSPORTS)
+            self.assertIs(mappings[0][0].backend, backend)
             self.assertEqual(weight.sum().item(), 18.0)
-        finally:
-            ipc_loader._LOADED_MODEL_TRANSPORTS.remove(backend)
 
 
 if __name__ == "__main__":

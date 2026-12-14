@@ -7,6 +7,8 @@ response. With torch_ipc the engine depends on the daemon staying alive; with
 vmm_fd the engine's own mappings keep the weights valid.
 """
 
+from __future__ import annotations
+
 import logging
 import os
 import signal
@@ -14,21 +16,16 @@ import socket
 import stat
 import threading
 import time
-from typing import List, Optional
+from typing import Optional
 
 import msgspec
 import torch
 import torch.nn as nn
 
 from sglang.srt.configs.load_config import LoadConfig
-from sglang.srt.model_loader.loader import (
-    BaseModelLoader,
-    _initialize_model,
-)
 from sglang.srt.platforms import current_platform
 
-from .config import build_load_spec, path_checkpoint_id, snapshot_incompatibility
-from .coordinator import RankMessage, sync_ranks, sync_result
+from .config import snapshot_incompatibility
 from .protocol import (
     PROTOCOL_VERSION,
     check_ipc_quant_support,
@@ -41,9 +38,14 @@ from .protocol import (
     send_msg,
 )
 from .schema import LoadSpec, SnapshotManifest
-from .snapshot_loader import Exported, SnapshotLoader
+from .snapshot_loader import (
+    Exported,
+    Found,
+    SnapshotLoader,
+    WeightsOrigin,
+    _local_device_uuid,
+)
 from .transport import (
-    AUTO_BACKEND,
     TORCH_IPC_BACKEND,
     VMM_FD_BACKEND,
     WeightCacheTransportBackend,
@@ -52,23 +54,12 @@ from .transport import (
     check_served_transport,
     get_client_transport_backend,
 )
-from .utils import load_format_identity, resolve_load_group
 
 logger = logging.getLogger(__name__)
 
 
 # How often the client polls the serving daemon's PID for liveness.
 _DAEMON_LIVENESS_POLL_INTERVAL = 5.0
-
-
-# Transport backends of loaded models, kept until the process exits. For
-# vmm_fd, a mapping keeps the daemon's memory alive, but the imported tensors
-# sit on non-owning storages and a parameter or view can outlive the model
-# object, so a loaded model's mappings must never be unmapped while this process
-# runs. Keeping the backends here keeps the owner of those mappings reachable;
-# nothing unmaps them on garbage collection, and the driver releases this
-# process's mappings and address reservation when it exits.
-_LOADED_MODEL_TRANSPORTS: List[WeightCacheTransportBackend] = []
 
 
 # This wire format carries the existing daemon's named tensors. It cannot
@@ -167,12 +158,15 @@ class _IpcTransport(WeightTransport):
     retains its existing alias handling. No handles travel in the manifest.
     """
 
-    def __init__(self, *, backend):
+    def __init__(self, *, backend=None, socket_path=None, spec=None):
         self.backend = backend
+        self.socket_path = socket_path
+        self.spec = spec
         self.entries = {}
         self.shuffled = []
         self.non_persistent = []
         self.small_m_w8a16 = {}
+        self._preloaded_bytes = 0
 
     def export_model(
         self, model: nn.Module, *, preserve_aiter_shuffle: bool
@@ -215,10 +209,6 @@ class _IpcTransport(WeightTransport):
         }
         storages.clear()
         self.entries = self.backend.prepare_export(state)
-        # The current client reads this marker from the transfer entry.
-        for name in self.shuffled:
-            if name in self.entries:
-                self.entries[name]["aiter_shuffled"] = True
         return {
             "transport_backend": self.backend.name,
             "shuffled": self.shuffled,
@@ -227,41 +217,130 @@ class _IpcTransport(WeightTransport):
         }
 
     def fetch(self, *, manifest, device):
-        raise RuntimeError("An IPC publisher cannot fetch its own snapshot")
+        response = _request(
+            self.socket_path,
+            spec=self.spec,
+            transport=manifest.source["transport_backend"],
+            version=manifest.version,
+        )
+        if response is None:
+            raise RuntimeError("Weight cache daemon disappeared after snapshot lookup")
+        result, self.backend = response
+        self._preloaded_bytes = result["preloaded_weights_bytes"]
+        entries = result["entries"]
+        if entries.keys() != manifest.storages.keys():
+            raise RuntimeError("IPC tensor names changed after snapshot lookup")
+        tensors = {}
+        for name, entry in entries.items():
+            meta = manifest.storages[name]
+            tensor = self.backend.import_tensor(entry)
+            if tensor.nbytes != meta.nbytes or tensor.device.type != meta.device:
+                raise RuntimeError(f"IPC tensor {name} differs from its manifest")
+            if entry["is_param"] != (meta.sharing == "shared_ro"):
+                raise RuntimeError(f"IPC tensor {name} changed kind after lookup")
+            tensors[name] = tensor
+        return tensors
 
     @property
     def zero_copy(self):
         return True
 
+    @property
+    def preloaded_weights_bytes(self):
+        return self._preloaded_bytes
+
     def close(self):
-        self.backend.close()
+        if self.backend is not None:
+            self.backend.close()
 
 
-class _IpcSnapshotLoader(SnapshotLoader):
-    """A daemon owns a single immutable publication for its lifetime."""
+class WeightCacheModelLoader(SnapshotLoader):
+    """Daemon publisher or engine reader of one immutable IPC snapshot.
 
-    def __init__(self, load_config, *, owner_backend, owner_sync):
-        super().__init__(load_config, owner=True)
-        self.publisher = _IpcTransport(backend=owner_backend)
+    The daemon owns publication. Both client and engine-spawned daemon mode
+    are readers. Only a client with no daemon on *any* rank may load raw.
+    """
+
+    def __init__(
+        self,
+        load_config: LoadConfig,
+        *,
+        owner_backend: Optional[WeightCacheTransportBackend] = None,
+        owner_sync=None,
+    ):
+        super().__init__(load_config, owner=owner_backend is not None)
+        self.publisher = _IpcTransport(backend=owner_backend) if self._owner else None
         self._owner_sync = owner_sync
+        self.socket_path = load_config.weight_cache_socket
+        self.weight_cache_mode = load_config.weight_cache_mode
+        self.spec: Optional[LoadSpec] = None
         self._manifest: Optional[SnapshotManifest] = None
+        self._daemon_pid: Optional[int] = None
 
     def _sync(self, *, group, message, close_on_error=True):
         # The daemon's world group uses --weight-cache-timeout and exits
         # immediately on a failed collective to avoid hanging in teardown.
-        return self._owner_sync(message)
+        if self._owner and self._owner_sync is not None:
+            return self._owner_sync(message)
+        return super()._sync(
+            group=group, message=message, close_on_error=close_on_error
+        )
 
     def _snapshot_support(self, *, spec, model_config, device_config):
+        # Keep the existing IPC gates while generic snapshot support records
+        # and validator attestations are unavailable.
         if reason := snapshot_incompatibility(spec):
             raise ValueError(reason)
         self.spec = spec
+        if self._owner:
+            return None
+        method, config = resolve_cache_quantization(model_config)
+        check_ipc_quant_support(method, config, where="client")
+        self.socket_path = self.load_config.weight_cache_socket or get_socket_path(
+            _local_device_uuid(device_config)
+        )
+        # A daemon serves just one immutable version. Read each local marker
+        # together with its manifest so presence participates in PreLoadAgree.
+        # A partial miss must stop all ranks before anyone allocates raw weights.
+        lookup = _request(
+            self.socket_path,
+            spec=spec,
+            transport=self.load_config.weight_cache_transport,
+        )
+        if lookup is None:
+            if self.weight_cache_mode == "daemon":
+                raise RuntimeError(
+                    f"Weight cache daemon not available at {self.socket_path}. "
+                    "In daemon mode, fallback to disk loading is disabled."
+                )
+            return "daemon absent"
+        reply, _ = lookup
+        self._daemon_pid = reply["pid"]
+        self._manifest = msgspec.msgpack.decode(
+            reply["manifest"], type=SnapshotManifest
+        )
+        if self._manifest.source["transport_backend"] != reply["transport_backend"]:
+            raise RuntimeError("IPC manifest and daemon transport disagree")
         return None
 
     def _read_marker(self, *, group_tag):
-        return None  # A new daemon always loads its own checkpoint.
+        return None if self._owner else self._manifest.version
 
     def _find(self, *, tag, version, device_config):
-        raise RuntimeError("An IPC publisher cannot read its own snapshot")
+        # SnapshotLoader verifies both the leader's version and this shard's
+        # digest before the constructor runs. Reject cross-device mappings.
+        local_uuid = _local_device_uuid(device_config)
+        for meta in self._manifest.storages.values():
+            if meta.device != "cpu" and meta.device_uuid != local_uuid:
+                raise RuntimeError("IPC snapshot belongs to a different GPU")
+        return Found(
+            self._manifest, _IpcTransport(socket_path=self.socket_path, spec=self.spec)
+        )
+
+    def _lookup_agree_extra(self, *, spec, manifest):
+        return msgspec.msgpack.encode(
+            (self.weight_cache_mode, manifest.source["transport_backend"])
+        )
 
     def _load_for_publish(self, *, loader, model_config, device_config, spec, raw_only):
         # The daemon also supports checkpoint loaders such as RunAI which
@@ -299,217 +378,90 @@ class _IpcSnapshotLoader(SnapshotLoader):
     def _discard(self, *, tag, group_tag, version):
         self._manifest = None
 
-    def download_model(self, model_config):
-        """The daemon handles its own model downloading."""
+    def _check_format(self, manifest):
+        if manifest.load_diff != _IPC_FORMAT or manifest.attestation:
+            raise ValueError("Unsupported IPC snapshot format")
 
+    def _prepare_install(self, *, skeleton, manifest, spec):
+        refs = dict(skeleton.named_parameters(remove_duplicate=False))
+        refs.update(_named_buffers(skeleton))
+        missing = [
+            name
+            for name, t in refs.items()
+            if t.is_meta and name not in manifest.storages
+        ]
+        if missing:
+            raise RuntimeError(f"Missing IPC tensors for meta model: {missing[:10]}")
+        return refs
 
-class WeightCacheModelLoader(BaseModelLoader):
-    """Load model weights from a Weight Cache Daemon through the transport the
-    daemon serves: CUDA IPC handles (torch_ipc) or CUDA VMM allocations passed
-    as file descriptors (vmm_fd).
-
-    In daemon mode (weight_cache_mode="daemon"), the engine and daemon share
-    the same GPU. Falling back to disk loading would cause OOM because both
-    processes would hold weights on the same GPU. Therefore, daemon mode
-    raises an error if the daemon is unavailable instead of falling back.
-
-    In client mode, disk fallback is allowed ONLY when the daemon is genuinely
-    absent (its Unix socket file does not exist). Every other failure is a hard
-    error rather than a silent fallback, so a broken IPC path never masquerades
-    as a healthy (but slow, disk-loaded) server:
-
-    - socket missing on all ranks    -> fall back to disk load
-    - only some ranks find a daemon  -> raise before mapping any weights
-    - connection refused             -> raise (daemon crashed after binding)
-    - config mismatch                -> raise (do NOT disk-load on a shared GPU
-                                        holding a different config's weights;
-                                        also surfaces fingerprint drift bugs)
-    - any protocol / transfer error  -> raise
-    """
-
-    def __init__(
-        self,
-        load_config: LoadConfig,
-        socket_path: Optional[str] = None,
-        fallback_loader_cls=None,
-        weight_cache_mode: str = "client",
-        fallback_load_format: str = "auto",
-        weight_cache_transport: str = AUTO_BACKEND,
-    ):
-        super().__init__(load_config)
-        self.socket_path = socket_path
-        self.weight_cache_mode = weight_cache_mode
-        self.weight_cache_transport = weight_cache_transport
-        self._fallback_loader_cls = fallback_loader_cls
-        self._fallback_load_format = fallback_load_format
-        self.preloaded_weights_bytes = 0
-        self._transport_backend = get_client_transport_backend(TORCH_IPC_BACKEND)
-
-    def load_model(
-        self,
-        *,
-        model_config,
-        device_config,
-    ) -> nn.Module:
-        """Load model weights from the weight cache daemon.
-
-        In daemon mode, raises RuntimeError if the daemon is unavailable
-        (fallback to disk loading would cause OOM on shared GPUs).
-        In client mode, falls back to DefaultModelLoader.
-        """
-        self.preloaded_weights_bytes = 0
-        tic = time.perf_counter()
-
-        group = resolve_load_group(self.load_config.load_group)
-        prepared = self._prepare_load(group, model_config, device_config)
-        if prepared is None:
-            if self.weight_cache_mode == "daemon":
+    def _install_snapshot(self, *, skeleton, manifest, storages, spec, constructed):
+        shuffled = set(manifest.source["shuffled"])
+        non_persistent = set(manifest.source["non_persistent"])
+        private = {}
+        for name, tensor in storages.items():
+            ref = constructed.get(name)
+            if ref is not None and (
+                tensor.shape != ref.shape or tensor.dtype != ref.dtype
+            ):
                 raise RuntimeError(
-                    f"[WeightCacheModelLoader] Weight cache daemon not available at "
-                    f"{self.socket_path}. In daemon mode, fallback to disk "
-                    f"loading is disabled because the daemon process already "
-                    f"holds weights on the same GPU — loading from disk would "
-                    f"cause OOM. Please ensure the weight cache daemon is "
-                    f"running and the config matches."
+                    f"IPC shape/dtype mismatch for {name}: {tensor.shape}/{tensor.dtype} "
+                    f"vs model={ref.shape}/{ref.dtype}"
                 )
-            logger.warning(
-                "[WeightCacheModelLoader] No rank found a daemon, loading from disk"
+            # Only clone after the base loader pins the mappings. An async
+            # buffer copy can then finish even if a subsequent install fails.
+            is_param = manifest.storages[name].sharing == "shared_ro"
+            if not is_param:
+                # Preserve views into one buffer while isolating its writes
+                # from the daemon and other readers.
+                storage = tensor.untyped_storage()
+                if storage not in private:
+                    private[storage] = storage.clone()
+                tensor = torch.empty(0, device=tensor.device, dtype=tensor.dtype).set_(
+                    private[storage],
+                    tensor.storage_offset(),
+                    tensor.size(),
+                    tensor.stride(),
+                )
+            self._set_module_tensor(
+                skeleton,
+                name,
+                tensor,
+                is_param=is_param,
+                aiter_shuffled=name in shuffled,
+                persistent=name not in non_persistent,
             )
-            return self._fallback_load(model_config, device_config)
 
-        cache_data, preloaded_bytes, quant_config = prepared
-        # Constructors can use collectives. All peers must have finished
-        # fetching and checking metadata before any starts construction.
-        try:
-            from sglang.srt.model_loader.utils import set_default_torch_dtype
+        # Restore dispatch flags and views without reprocessing shared weights.
+        for path, enabled in manifest.source["small_m_w8a16"].items():
+            skeleton.get_submodule(path).small_m_w8a16 = enabled
+        self._rebuild_stale_views(skeleton)
+        return skeleton.eval()
 
-            with set_default_torch_dtype(model_config.dtype), torch.device("meta"):
-                model = _initialize_model(model_config, self.load_config, quant_config)
-        except BaseException:
-            self._transport_backend.close()
-            raise
-
-        with sync_result(group=group):
-            model = self._install_from_cache(model, cache_data, tic)
-        self.preloaded_weights_bytes = preloaded_bytes
+    def load_model(self, *, model_config, device_config):
+        self._manifest = None
+        model = super().load_model(
+            model_config=model_config, device_config=device_config
+        )
+        if self.origin is WeightsOrigin.SNAPSHOT:
+            transport = self._manifest.source["transport_backend"]
+            self._start_daemon_liveness_watchdog(
+                self._daemon_pid, fatal=transport == TORCH_IPC_BACKEND
+            )
+            logger.info(
+                "[WeightCacheModelLoader] Loaded model via IPC snapshot version=%s "
+                "(mode=%s, transport=%s)",
+                self._manifest.version,
+                self.weight_cache_mode,
+                transport,
+            )
+        elif not self._owner:
+            logger.warning(
+                "No weight cache daemon at %s, loaded model from disk", self.socket_path
+            )
         return model
 
-    def _prepare_load(self, group, model_config, device_config):
-        """Agree on publication, format and transport before requesting handles."""
-        try:
-            method, config = resolve_cache_quantization(model_config)
-            check_ipc_quant_support(method, config, where="client")
-            spec = build_load_spec(
-                model_config,
-                checkpoint_id=path_checkpoint_id(),
-                device=device_config.device,
-                draft_model_idx=self.load_config.draft_model_idx,
-            )
-            if self.socket_path is None:
-                self.socket_path = get_socket_path(
-                    current_platform.get_device_uuid(int(device_config.gpu_id))
-                )
-            lookup = _request(
-                self.socket_path, spec=spec, transport=self.weight_cache_transport
-            )
-            publication, backend = None, None
-            if lookup is None:
-                if self.weight_cache_mode == "daemon":
-                    raise RuntimeError(f"Required daemon missing at {self.socket_path}")
-            else:
-                reply, _ = lookup
-                manifest = msgspec.msgpack.decode(
-                    reply["manifest"], type=SnapshotManifest
-                )
-                if manifest.spec_digest != spec.digest() or not manifest.version:
-                    raise RuntimeError("Invalid IPC snapshot manifest")
-                publication = manifest.version
-                backend = reply["transport_backend"]
-                if manifest.source["transport_backend"] != backend:
-                    raise RuntimeError("IPC manifest and daemon transport disagree")
-            agree = msgspec.msgpack.encode(
-                (
-                    spec.digest(include_rank=False),
-                    publication,
-                    backend,
-                    self.weight_cache_mode,
-                    load_format_identity(self._fallback_load_format),
-                )
-            )
-        except Exception as exc:
-            if group is not None and group.world_size > 1:
-                sync_ranks(group=group, message=RankMessage(error=repr(exc)))
-            raise
-        sync_ranks(group=group, message=RankMessage(agree=agree))
-        if publication is None:
-            return None
-        previous = self._transport_backend
-        try:
-            with sync_result(group=group):
-                response = _request(
-                    self.socket_path, spec=spec, transport=backend, version=publication
-                )
-                if response is None:
-                    raise RuntimeError("Weight cache daemon disappeared after lookup")
-                result, self._transport_backend = response
-                return self._prepare_install(model_config, result)
-        except BaseException:
-            if self._transport_backend is not previous:
-                self._transport_backend.close()
-            raise
-
-    def _prepare_install(self, model_config, cache_data):
-        from sglang.srt.model_loader.loader import _get_quantization_config
-
-        # Older daemons omit this field. No correction is needed in that case.
-        nbytes = cache_data.get("preloaded_weights_bytes")
-        if nbytes is None:
-            nbytes = 0
-        if type(nbytes) is not int or nbytes < 0:
-            raise RuntimeError(
-                "[WeightCacheModelLoader] Daemon returned invalid weight-memory "
-                f"metadata: preloaded_weights_bytes={nbytes!r}"
-            )
-        if not isinstance(cache_data.get("entries"), dict):
-            raise RuntimeError("Invalid weight cache entries")
-        quant_config = _get_quantization_config(model_config, self.load_config)
-        return cache_data, nbytes, quant_config
-
-    def _install_from_cache(self, model, cache_data, tic):
-        try:
-            self._bind_entries(model, cache_data["entries"])
-        except BaseException:
-            self._transport_backend.close()
-            raise
-
-        # Skip _post_load_weights: the daemon already ran
-        # process_weights_after_loading on the weights before exporting
-        # IPC handles. Running it again would double-process (e.g.,
-        # re-quantize already-quantized weights), corrupting tensor data.
-
-        # Rebuild stale tensor views. Some modules store tensor views as
-        # plain attributes (not parameters/buffers) during __init__. When
-        # the model is initialized on meta device and then weights are
-        # replaced via IPC mapping, these views still point to the old
-        # meta storage. We must recreate them from the now-valid tensors.
-        self._rebuild_stale_views(model)
-
-        # With torch_ipc the model points into the daemon's GPU memory via CUDA
-        # IPC. If the daemon dies, those pointers dangle, so watch it and fail
-        # loud. vmm_fd mappings keep the memory alive, so a dead daemon is
-        # only logged there.
-        self._start_daemon_liveness_watchdog(
-            cache_data.get("pid"),
-            fatal=self._transport_backend.name == TORCH_IPC_BACKEND,
-        )
-
-        logger.info(
-            f"[WeightCacheModelLoader] Loaded model via IPC "
-            f"(mode={self.weight_cache_mode}), "
-            f"total={time.perf_counter() - tic:.2f}s"
-        )
-
-        return model.eval()
+    def download_model(self, model_config):
+        """The daemon handles its own model downloading."""
 
     def _start_daemon_liveness_watchdog(
         self, daemon_pid: Optional[int], *, fatal: bool = True
@@ -595,7 +547,9 @@ class WeightCacheModelLoader(BaseModelLoader):
             )
 
     @staticmethod
-    def _set_module_tensor(model, name, tensor, is_param=True, *, aiter_shuffled=False):
+    def _set_module_tensor(
+        model, name, tensor, is_param=True, *, aiter_shuffled=False, persistent=True
+    ):
         """Replace or register a parameter/buffer in the model by its full dotted name.
 
         This is necessary because setting param.data on a meta-device tensor
@@ -629,157 +583,4 @@ class WeightCacheModelLoader(BaseModelLoader):
                 del obj._parameters[leaf_name]
             elif hasattr(obj, leaf_name) and leaf_name not in obj._buffers:
                 delattr(obj, leaf_name)
-            obj.register_buffer(leaf_name, tensor)
-
-    def _bind_entries(self, model: nn.Module, entries) -> nn.Module:
-        """Bind the daemon's tensors to a meta model and check every parameter and buffer."""
-        # Build lookup dicts of existing parameter/buffer names in the
-        # meta-device model. Post-quantization parameters (e.g. weight_scale
-        # from FP8) are created by process_weights_after_loading, which the
-        # daemon already ran. These params exist in the daemon's entries but
-        # NOT in the meta-device model — we must register them as new attrs.
-        # Use dicts (not sets) so we can do O(1) shape/dtype validation
-        # without re-traversing the model tree on every lookup.
-        # remove_duplicate=False mirrors the daemon's export (which keys tied
-        # weights under every name) so a tied parameter is recognized under all
-        # of its names here too.
-        existing_params = {
-            name: param
-            for name, param in model.named_parameters(remove_duplicate=False)
-        }
-        existing_buffers = {name: buf for name, buf in model.named_buffers()}
-        existing_names = set(existing_params) | set(existing_buffers)
-
-        imported_refs = []
-        imported_count = 0
-        mismatched = []
-        new_params_count = 0
-        map_tic = time.perf_counter()
-
-        # Iterate over ALL daemon entries (not just model params/buffers).
-        # This ensures post-quantization parameters (weight_scale, etc.)
-        # that were created by process_weights_after_loading are also mapped.
-        for name, entry in entries.items():
-            imported_tensor = self._transport_backend.import_tensor(entry)
-            is_param = entry.get("is_param", True)
-
-            if name in existing_names:
-                # Existing parameter/buffer — validate shape/dtype
-                if name in existing_params:
-                    ref_param = existing_params[name]
-                else:
-                    ref_param = existing_buffers[name]
-                if (
-                    imported_tensor.shape != ref_param.shape
-                    or imported_tensor.dtype != ref_param.dtype
-                ):
-                    mismatched.append(
-                        f"  {name}: IPC={imported_tensor.shape}/{imported_tensor.dtype} "
-                        f"vs model={ref_param.shape}/{ref_param.dtype}"
-                    )
-                    del imported_tensor
-                    continue
-
-            # Replace or register the tensor in the model
-            self._set_module_tensor(
-                model,
-                name,
-                imported_tensor,
-                is_param=is_param,
-                aiter_shuffled=entry.get("aiter_shuffled") is True,
-            )
-            imported_refs.append(imported_tensor)
-            imported_count += 1
-
-            if name not in existing_names:
-                new_params_count += 1
-
-        if mismatched:
-            raise RuntimeError(
-                f"[WeightCacheModelLoader] {len(mismatched)} tensor(s) have "
-                f"shape/dtype mismatch between the IPC daemon and the "
-                f"meta-initialized model. The quantization method passed the "
-                f"IPC allowlist gate (check_ipc_quant_support), so this is NOT an "
-                f"unsupported-quant case — it indicates the daemon's weight "
-                f"fingerprint is incomplete or the daemon/client configs drifted "
-                f"(a bug to fix), not merely uninitialized weights:\n"
-                + "\n".join(mismatched)
-            )
-
-        # After mapping every daemon entry, any tensor still on the meta device
-        # is one the daemon did NOT provide. Filling it with torch.empty() would
-        # hand the model uninitialized GPU memory — silently producing wrong
-        # output, the worst failure mode for a load path. Hard-error and list the
-        # offenders instead.
-        #
-        # The daemon exports the full state_dict AND non-persistent buffers
-        # (e.g. rotary embedding cos_sin_cache), so a correct setup leaves nothing
-        # on meta here. A non-empty list means the daemon's export is incomplete,
-        # or the model has a genuinely-recomputable buffer that must be recomputed
-        # explicitly (not filled with garbage) — add that handling here if needed.
-        still_on_meta_params = [
-            name
-            for name, param in model.named_parameters()
-            if param.device.type == "meta"
-        ]
-        still_on_meta_buffers = [
-            name for name, buf in model.named_buffers() if buf.device.type == "meta"
-        ]
-
-        if still_on_meta_params or still_on_meta_buffers:
-            raise RuntimeError(
-                f"[WeightCacheModelLoader] After IPC mapping, "
-                f"{len(still_on_meta_params)} parameter(s) and "
-                f"{len(still_on_meta_buffers)} buffer(s) remain on the meta device "
-                f"— the daemon did not export them. Refusing to fill them with "
-                f"uninitialized memory, which would silently produce wrong output. "
-                f"This means the daemon's export is incomplete, or a recomputable "
-                f"buffer needs explicit recompute logic here.\n"
-                f"  params: {still_on_meta_params[:10]}"
-                f"{'...' if len(still_on_meta_params) > 10 else ''}\n"
-                f"  buffers: {still_on_meta_buffers[:10]}"
-                f"{'...' if len(still_on_meta_buffers) > 10 else ''}"
-            )
-
-        map_elapsed = time.perf_counter() - map_tic
-
-        # Keep the imported tensors referenced from the model. With torch_ipc
-        # each one owns its IPC mapping, which GC would close; vmm_fd mappings
-        # are owned by the transport backend kept below.
-        if imported_refs:
-            model._ipc_imported_tensors = imported_refs
-        # Keep transport backend alive for the model lifetime (VMM backend owns
-        # VA mappings that must stay mapped while tensors are in use). A tensor
-        # can outlive the model object, so the mappings are not released with
-        # the model: they stay until the process exits.
-        model._weight_cache_transport_backend = self._transport_backend
-        _LOADED_MODEL_TRANSPORTS.append(self._transport_backend)
-
-        logger.info(
-            f"[WeightCacheModelLoader] Zero-copy: mapped {imported_count} tensors "
-            f"({new_params_count} new post-quant), time={map_elapsed:.3f}s"
-        )
-
-        return model
-
-    def _fallback_load(self, model_config, device_config) -> nn.Module:
-        """Fall back to DefaultModelLoader for disk-based loading."""
-        from sglang.srt.configs.load_config import LoadConfig
-        from sglang.srt.model_loader.loader import DefaultModelLoader
-
-        fallback_config = LoadConfig(
-            load_format=self._fallback_load_format,
-            download_dir=self.load_config.download_dir,
-            model_loader_extra_config=self.load_config.model_loader_extra_config,
-            tp_rank=self.load_config.tp_rank,
-            load_group=self.load_config.load_group,
-        )
-        loader_cls = self._fallback_loader_cls or DefaultModelLoader
-        fallback = loader_cls(fallback_config)
-        return fallback.load_model(
-            model_config=model_config, device_config=device_config
-        )
-
-    def download_model(self, model_config) -> None:
-        """No-op: daemon handles its own model downloading."""
-        pass
+            obj.register_buffer(leaf_name, tensor, persistent=persistent)

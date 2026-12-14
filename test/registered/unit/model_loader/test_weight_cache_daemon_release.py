@@ -30,7 +30,7 @@ from sglang.srt.distributed.device_communicators.pynccl import PyNcclCommunicato
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.weight_cache import daemon
 from sglang.srt.weight_cache.coordinator import RankMessage
-from sglang.srt.weight_cache.ipc_loader import _IpcSnapshotLoader
+from sglang.srt.weight_cache.ipc_loader import WeightCacheModelLoader
 from sglang.srt.weight_cache.snapshot_loader import (
     Exported,
     PublishPlan,
@@ -237,7 +237,7 @@ class TestDaemonEntryPoint(CustomTestCase):
                         str(rank) if include_rank else "common"
                     ),
                 )
-                loader = _IpcSnapshotLoader(
+                loader = WeightCacheModelLoader(
                     LoadConfig(),
                     owner_backend=self.transport_backend,
                     owner_sync=self._sync_publication,

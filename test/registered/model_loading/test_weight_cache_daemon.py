@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 import sys
 import time
@@ -151,11 +152,32 @@ def _process_tree(pid: int) -> list:
     return [proc, *proc.children(recursive=True)]
 
 
+class _IpcSnapshotCheck:
+    def test_loaded_via_ipc(self):
+        """Generation would also succeed if a rank silently loaded from disk."""
+        marker = "[WeightCacheModelLoader] Loaded model via IPC snapshot version="
+        count = _wait_for_log_count(self.log_files, marker, self.tp_size)
+        self.assertEqual(count, self.tp_size, "Expected one IPC snapshot load per rank")
+        loads = "\n".join(
+            line for line in _read_logs(self.log_files).splitlines() if marker in line
+        )
+        if self.tp_size > 1:
+            ranks = re.findall(r"\bTP(\d+)\b", loads)
+            self.assertCountEqual(map(int, ranks), range(self.tp_size), loads)
+
+        transport = "vmm_fd" if "vmm_fd" in self.daemon_args else "torch_ipc"
+        versions = re.findall(
+            rf"version=([0-9a-f]{{64}}) \(mode=client, transport={transport}\)", loads
+        )
+        self.assertEqual(len(versions), self.tp_size, loads)
+        self.assertEqual(len(set(versions)), 1, loads)
+
+
 @unittest.skipIf(
     torch.cuda.device_count() < 2,
     "TP=2 weight cache daemon test requires >=2 GPUs (skipped on the 1-gpu runner)",
 )
-class TestWeightCacheDaemonTP2(CustomTestCase):
+class TestWeightCacheDaemonTP2(_IpcSnapshotCheck, CustomTestCase):
     """E2E test: start weight cache daemons, then launch server in client mode with TP2."""
 
     model_override = None
@@ -302,35 +324,8 @@ class TestWeightCacheDaemonTP2(CustomTestCase):
             self.skipTest("no disk reference for this configuration")
         self.assertEqual(self.greedy_outputs, self.disk_outputs)
 
-    def test_loaded_via_ipc(self):
-        """Assert the server actually loaded weights over IPC.
 
-        Without this, the test would still pass if the IPC path silently
-        regressed to disk loading (the daemon would just sit unused), because
-        generation output looks identical either way. The engine-side loader
-        logs "[WeightCacheModelLoader] Loaded model via IPC" on every rank, so
-        its presence in the captured server logs is our proof the IPC path ran.
-        """
-        for stream in (getattr(self, "stdout", None), getattr(self, "stderr", None)):
-            if stream is not None:
-                try:
-                    stream.flush()
-                except OSError:
-                    pass
-        logs = ""
-        for path in (STDOUT_FILENAME, STDERR_FILENAME):
-            if os.path.exists(path):
-                with open(path, errors="replace") as f:
-                    logs += f.read()
-        self.assertIn(
-            "Loaded model via IPC",
-            logs,
-            "Expected the client server to load weights via IPC, but the IPC "
-            "load log line was not found — the loader likely fell back to disk.",
-        )
-
-
-class TestWeightCacheDaemonTP1Smoke(CustomTestCase):
+class TestWeightCacheDaemonTP1Smoke(_IpcSnapshotCheck, CustomTestCase):
     """Always-on TP=1 smoke: start a single weight cache daemon, launch a server
     in client mode, and confirm it loads weights via IPC and generates.
 
@@ -454,27 +449,6 @@ class TestWeightCacheDaemonTP1Smoke(CustomTestCase):
         text = data["choices"][0]["text"]
         self.assertIsInstance(text, str)
         self.assertGreater(len(text), 0, "Empty generation output")
-
-    def test_loaded_via_ipc(self):
-        """Assert the server actually loaded weights over IPC (see the TP=2
-        variant for why this guard matters)."""
-        for stream in (getattr(self, "stdout", None), getattr(self, "stderr", None)):
-            if stream is not None:
-                try:
-                    stream.flush()
-                except OSError:
-                    pass
-        logs = ""
-        for path in (SMOKE_STDOUT_FILENAME, SMOKE_STDERR_FILENAME):
-            if os.path.exists(path):
-                with open(path, errors="replace") as f:
-                    logs += f.read()
-        self.assertIn(
-            "Loaded model via IPC",
-            logs,
-            "Expected the client server to load weights via IPC, but the IPC "
-            "load log line was not found — the loader likely fell back to disk.",
-        )
 
 
 class TestWeightCacheDaemonQwen3MoeDP(TestWeightCacheDaemonTP2):
