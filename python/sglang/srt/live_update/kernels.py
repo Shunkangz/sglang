@@ -60,7 +60,7 @@ class KernelAdapter(ABC):
         """Unload ``builds`` from this rank and return the ones unloaded.
 
         Called only for builds that are neither bound nor kept for rollback, once the CUDA graph step finds no
-        captured graph that can still launch them (``cuda_graph.rank.release_builds``). Drop every reference to
+        captured graph that can still launch them (``cuda_graph.step.release_builds``). Drop every reference to
         the library, then unload it. The default keeps every build loaded; a warm restart frees them.
         """
         return []
