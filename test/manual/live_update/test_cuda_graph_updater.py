@@ -5,6 +5,7 @@ SGLANG_LIVE_UPDATE_CUDA_GRAPH=1 python test/manual/live_update/test_cuda_graph_u
 
 import os
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
 
@@ -126,6 +127,15 @@ class TestCudaGraphUpdater(unittest.TestCase):
         )
         for _ in range(3):
             costs.record(costs.current, apply_ms=5, recapture_ms=1)
+        # A one-rank profile must not force a slower rebuild on a TP group.
+        group = object()
+        with (
+            patch.object(torch.distributed, "is_initialized", return_value=True),
+            patch.object(torch.distributed, "get_world_size", return_value=2) as size,
+        ):
+            self.assertEqual(local.decide(costs=costs, tp_group=group, **args), fixed)
+            self.assertIsNone(costs.current)
+            size.assert_called_once_with(group=group)
         veto = local.decide(costs=costs, **args)
         self.assertTrue(veto.release_graphs)
         for step in (local, peer):

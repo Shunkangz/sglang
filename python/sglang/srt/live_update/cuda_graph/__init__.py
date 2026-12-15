@@ -40,15 +40,21 @@ Where it meets SGLang:
 
 Optional cost policy (off by default):
 
-- Use one ``costs = GraphCosts()`` per engine and rank. Pass it only when the caller can release and
+- Use one ``costs = GraphCosts(tp_size=tp_size)`` per engine and rank (default 1). Pass it only when the caller can release and
   recapture the same change from the new code. Start a new profile after changing the model, engine
-  configuration or hardware. ``gp = step.decide(plan=plan, swaps=swaps, costs=costs)`` sets
+  configuration, memory-pool reuse or hardware. ``step.decide(plan=plan, swaps=swaps, costs=costs, tp_group=group)`` sets
   ``key = costs.current`` (None if ineligible). As usual, agree on all ranks' votes before teardown.
-- In calibration runs only, time both successful alternatives on equivalent pools. For a non-None key,
-  call ``costs.record(key, apply_ms=hot_ms, recapture_ms=cold_ms)``. Measure the entire synchronized
-  ``step.rebuild`` vs release, warmup and recapture with recording enabled. Exclude shared work,
-  canary and decide; do not use just the receipt's apply_ms. No calibration runs on live requests.
-- With at least three pairs for this graph layout and target mix, recapture if the median of the
+  The group defaults to the distributed world. A profile with the wrong size is ignored.
+- In calibration runs only, measure the entire synchronized ``step.rebuild`` vs release, warmup and
+  recapture with recording enabled. Exclude shared work, canary and decide; do not use just the receipt's
+  apply_ms. Match deployment pool reuse: in a six-site GB10 test, rebuilding was faster, but reusing
+  memory pools narrowed the gap. No calibration runs on live requests.
+- Start each alternative together across TP ranks and synchronize local device work before stopping
+  the clock. Gather both timings from every rank **before** checking local key eligibility. Discard a
+  trial if either path failed on any rank. For TP=2, each eligible rank records the same pair of vectors,
+  e.g. ``costs.record(key, apply_ms=[20, 12], recapture_ms=[10, 30])``. This is one 20 vs 30 ms
+  observation, not two votes. For TP=1 the original scalar arguments still work.
+- With at least three pairs for this graph layout, target mix and launch overrides, recapture if the median of the
   last seven cold/hot ratios is below 0.9. Otherwise keep the safety planner's action. The policy
   never enables a swap, changes a mandatory recapture, or discards a graph-only topology edit.
 

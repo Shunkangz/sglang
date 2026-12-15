@@ -160,8 +160,15 @@ class GraphStep:
         edits: Sequence[TopologyEdit] = (),
         compact: bool = False,
         costs: Optional[GraphCosts] = None,
+        tp_group=None,
     ) -> GraphPlan:
         """Apply any local cost veto before agree(), never after the ranks have voted."""
+        if costs is not None and torch.distributed.is_initialized():
+            # Never let a single-rank calibration veto an update for the group.
+            # No collective here: ranks can have different eligible workloads.
+            if costs.tp_size != torch.distributed.get_world_size(group=tp_group):
+                costs.current = None
+                costs = None
         self.graph_plan = self.updater.plan(
             plan=plan,
             swaps=swaps,

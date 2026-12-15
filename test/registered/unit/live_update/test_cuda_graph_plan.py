@@ -309,6 +309,49 @@ class TestGraphCosts(CustomTestCase):
         self.record(*[(10, 11)] * 4)
         self.assertIs(self.choose(), self.patch)
 
+    def test_tp_uses_completion_time_of_each_path(self):
+        self.costs = GraphCosts(tp_size=2)
+        self.record(*[([20, 12], [10, 30])] * 3)
+        self.assertIs(self.choose(), self.patch)
+        self.costs = GraphCosts(tp_size=2)
+        self.record(*[([20, 12], [10, 15])] * 2)
+        self.assertIs(self.choose(), self.patch)
+        self.record(([20, 12], [10, 15]))
+        veto = self.choose()
+        self.assertTrue(veto.release_graphs)
+        self.assertIn("0.750", veto.reasons[0])
+
+    def test_tp_rejects_incomplete_or_invalid_pairs(self):
+        with self.assertRaises(ValueError):
+            GraphCosts(tp_size=0)
+        self.costs = GraphCosts(tp_size=2)
+        for bad in (10, [], [10], [10, 11, 12], [10, float("nan")], [10, 0]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.record(([20, 12], bad))
+        self.record(*[([20, 12], [10, 15])] * 2)
+        self.assertIs(self.choose(), self.patch)
+
+    def test_launch_overrides_have_separate_calibrations(self):
+        def with_launch(**fields):
+            swap = _swap(launch=LaunchOverride(**fields), launcher_unchanged=False)
+            return msgspec.structs.replace(self.patch, swaps=(swap,))
+
+        small = with_launch(block=(128, 1, 1))
+        self.assertIs(self.choose(small), small)
+        self.key = self.costs.current
+        self.record(*[(20, 10)] * 3)
+        self.assertTrue(self.choose(with_launch(block=(128, 1, 1))).release_graphs)
+        for fields in (
+            dict(block=(512, 1, 1)),
+            dict(grid=(32, 1, 1)),
+            dict(grid_mul=(2, 1, 1)),
+            dict(grid_div=(2, 1, 1)),
+            dict(smem=1024),
+        ):
+            gp = with_launch(**({"block": (128, 1, 1)} | fields))
+            self.assertIs(self.choose(gp), gp)
+        self.assertIs(self.choose(), self.patch)
+
     def test_only_comparable_samples_match(self):
         self.record(*[(10, 1)] * 3)
         self.assertTrue(self.choose().release_graphs)
