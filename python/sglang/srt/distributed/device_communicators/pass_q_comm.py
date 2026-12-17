@@ -292,6 +292,12 @@ class PassQCommunicator:
             self._handle.get_buffer(p, self.o_recv.shape, o_dtype, self._o_offset)
             for p in range(self.world_size)
         ]
+        self._peer_lse_recv = [
+            self._handle.get_buffer(
+                p, self.lse_recv.shape, torch.float32, self._lse_offset
+            )
+            for p in range(self.world_size)
+        ]
         # Copy-engine writes walk the peers from rank + 1, so that ranks start
         # on different destinations.
         self._peers = [
@@ -309,6 +315,22 @@ class PassQCommunicator:
         ``slot``, for a partial the caller computes itself: slot ``rank`` or an
         extra slot. The LSE view has FlashAttention's varlen layout."""
         return self.o_recv[slot, :rows], self.lse_recv[slot, :, :rows]
+
+    def direct_slot(self, home: int, rows: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Output and LSE destinations at the query's home, indexed by producer."""
+        assert 0 < rows <= self.max_home_rows
+        return (
+            self._peer_o_recv[home][self.rank, :rows],
+            self._peer_lse_recv[home][self.rank, :, :rows],
+        )
+
+    def merge_direct(self, rows: int) -> torch.Tensor:
+        """Publish peer stores and wait for every producer before the local merge."""
+        self._handle.barrier(channel=_EXCHANGE_CE_CHANNEL)
+        return self.merge(
+            self.o_recv[: self.world_size, :rows],
+            self.lse_recv[: self.world_size, :, :rows].transpose(1, 2),
+        )
 
     def all_gather_rows(
         self, q_local: torch.Tensor, rows: Sequence[int], transport: str = "sm"

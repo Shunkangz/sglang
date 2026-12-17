@@ -579,6 +579,12 @@ class Envs:
     # VA, in SGLANG_KV_SHARD_GATHER_CHUNK_MB chunks; needs NVLS).
     SGLANG_KV_SHARD_GATHER_TRANSPORT = EnvStr("nccl")
     SGLANG_KV_SHARD_GATHER_CHUNK_MB = EnvInt(8)
+    # QSA zigzag prefill on a single NVLink node. "off" preserves the
+    # existing backend. "auto" uses direct Q when the batch's padded
+    # prefix / new-token ratio reaches this threshold. "kv" and "q" are
+    # controls; unsafe Q shapes still fall back to KV.
+    SGLANG_QSA_KV_SHARD_DISPATCH = EnvStr("off")
+    SGLANG_QSA_PASS_Q_MIN_RATIO = EnvInt(128)
     # With the multicast transport, stop each rank's gather copies at the next
     # chunk boundary while the forward runs its latency-critical collectives.
     # Opt-in: a paused gate, and a peer's exit-barrier wait on it, stall every

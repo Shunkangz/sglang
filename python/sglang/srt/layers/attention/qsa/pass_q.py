@@ -393,6 +393,10 @@ class QSAPassQ:
         # keeps every selected token and maps a slot to itself.
         self.inplace = inplace
         self.transport = pass_q_transport()
+        self.max_total_rows = int(
+            os.environ.get("SGLANG_BENCH_KV_SHARD_PASS_Q_MAX_ROWS", "73728")
+        )
+        self.gather_stream = None
         self.q_comm: Optional[PassQCommunicator] = None
         self.payload_comm: Optional[PassQCommunicator] = None
         self.forward: Optional[dict] = None
@@ -400,9 +404,7 @@ class QSAPassQ:
     def ensure_comms(self, *, num_heads: int, head_dim: int, block_topk: int):
         if self.q_comm is not None:
             return
-        max_total = int(
-            os.environ.get("SGLANG_BENCH_KV_SHARD_PASS_Q_MAX_ROWS", "73728")
-        )
+        max_total = self.max_total_rows
         max_home = -(-max_total // self.shards)
         self.q_comm = PassQCommunicator(
             self.group,
@@ -413,6 +415,8 @@ class QSAPassQ:
             v_head_dim=head_dim,
             extra_slots=0,
         )
+        if (self.q_comm.rank, self.q_comm.world_size) != (self.rank, self.shards):
+            raise RuntimeError("QSA CP ranks and KV shard ownership must agree")
         payload_width = block_topk + _PAYLOAD_EXTRA
         assert payload_width % 2 == 0
         # int32 payload rows travel as bf16 pairs.
@@ -488,6 +492,19 @@ class QSAPassQ:
             compress_ratio=compress_ratio,
             token_topk=token_topk,
         )
+        if self.transport == "direct":
+            return self._attend_direct(
+                q,
+                k_pool,
+                v_pool,
+                None if new_tokens_stored else k_new,
+                None if new_tokens_stored else v_new,
+                slot_table,
+                scale,
+                block_topk,
+                compress_ratio,
+                token_topk,
+            )
         q_all = self.q_comm.all_gather_rows(q, rows, transport=self.transport)
         payload_all = (
             self.payload_comm.all_gather_rows(
@@ -529,6 +546,69 @@ class QSAPassQ:
             o_send, lse_send, rows, transport=self.transport
         )
         return self.q_comm.merge(o_recv, lse_recv)
+
+    def _attend_direct(
+        self,
+        q,
+        k_pool,
+        v_pool,
+        k_new,
+        v_new,
+        slot_table,
+        scale,
+        block_topk,
+        compress_ratio,
+        token_topk,
+    ) -> torch.Tensor:
+        """Overlap query exchange with local work, then store directly at home."""
+        fwd = self.forward
+        payload, rows = fwd["payload"], fwd["rows"]
+        n = q.shape[0]
+        comm = self.q_comm
+        assert 0 < n <= comm.max_home_rows and rows == [n] * self.shards
+        if self.gather_stream is None:
+            self.gather_stream = torch.cuda.Stream(device=q.device)
+        main, side = torch.cuda.current_stream(q.device), self.gather_stream
+
+        # Order the CE entry barrier after the previous merge on every rank.
+        # Until the gather joins, only the local slot is safe to write.
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            queries = comm.all_gather_rows(q, rows, transport="ce")
+            selections = (
+                self.payload_comm.all_gather_rows(
+                    payload.view(torch.bfloat16).view(n, 1, -1), rows, transport="ce"
+                )
+                .view(torch.int32)
+                .view(n * self.shards, -1)
+            )
+
+        def partial(query, selection, output, lse):
+            phys, counts = pass_q_resolve(
+                selection,
+                slot_table,
+                fwd["prefix_lens"],
+                fwd["seq_lens"],
+                fwd["new_base"],
+                rank=self.rank,
+                shards=self.shards,
+                page_size=self.page_size,
+                block_topk=block_topk,
+                compress_ratio=compress_ratio,
+                token_topk=token_topk,
+                single_source=k_new is None,
+            )
+            pass_q_sparse_attention(
+                query, k_pool, v_pool, k_new, v_new, phys, counts, scale, output, lse
+            )
+
+        partial(q, payload, *comm.local_slot(self.rank, n))
+        main.wait_stream(side)
+        for step in range(1, self.shards):
+            home = (self.rank + step) % self.shards
+            segment = slice(home * n, (home + 1) * n)
+            partial(queries[segment], selections[segment], *comm.direct_slot(home, n))
+        return comm.merge_direct(n)
 
     def attend_local(
         self,

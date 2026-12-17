@@ -16,6 +16,7 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -42,6 +43,7 @@ from sglang.srt.layers.attention.qsa.pass_q import (
     inplace_enabled,
     pass_q_enabled,
 )
+from sglang.srt.layers.attention.qsa.shard_dispatch import ShardDispatch
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     pack_qsa_prefill_kv,
     qwen_sparse_fa2_cu_seqlens_triton,
@@ -251,9 +253,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._kv_shard_pool = get_kv_shard_pool(self.token_to_kv_pool)
         if self._kv_shard_pool is not None:
             self.needs_cpu_seq_lens = True
-        # BENCH: the pass-Q arm moves query rows instead of prefix KV.
         self._pass_q: Optional[QSAPassQ] = None
-        if self._kv_shard_pool is not None and pass_q_enabled():
+        self._dispatch: Optional[ShardDispatch] = None
+        mode = envs.SGLANG_QSA_KV_SHARD_DISPATCH.get()
+        if self._kv_shard_pool is not None and (mode != "off" or pass_q_enabled()):
             from sglang.srt.mem_cache.page_interleave import get_kv_shard_group
 
             pool = self._kv_shard_pool
@@ -263,7 +266,29 @@ class QwenSparseAttnBackend(AttentionBackend):
                 page_size=pool.page_size,
                 group=get_kv_shard_group(False).device_group,
             )
-            logger.info("QSA pass-Q enabled (transport %s)", self._pass_q.transport)
+            if mode != "off":
+                if (
+                    runner.model_config.dtype != torch.bfloat16
+                    or pool.dtype != torch.bfloat16
+                ):
+                    raise ValueError("QSA shard dispatch requires BF16 queries and KV")
+                self._direct_q = self._pass_q
+                self._direct_q.transport = "direct"
+                self._inplace_kv = QSAPassQ(
+                    rank=0, shards=1, page_size=pool.page_size, group=None, inplace=True
+                )
+                self._dispatch = ShardDispatch(
+                    mode=mode,
+                    min_ratio=envs.SGLANG_QSA_PASS_Q_MIN_RATIO.get(),
+                    max_rows=self._direct_q.max_total_rows,
+                    shards=pool.shard_size,
+                    page_size=pool.page_size,
+                    max_prefix_tokens=pool.shard_spec.max_prefix_tokens,
+                    chunk_tokens=pool.shard_spec.chunk_tokens,
+                )
+                logger.info("QSA shard dispatch enabled: %s", self._dispatch)
+            else:
+                logger.info("QSA pass-Q enabled (transport %s)", self._pass_q.transport)
         elif inplace_enabled():
             self._pass_q = QSAPassQ(
                 rank=0, shards=1, page_size=64, group=None, inplace=True
@@ -833,7 +858,19 @@ class QwenSparseAttnBackend(AttentionBackend):
             # before this stream issues further collectives on the CP group.
             torch.cuda.current_stream().wait_stream(get_stream("qsa_cp_kv"))
             self._cp_kv_pending = None
+        if self._pass_q is not None:
+            self._pass_q.end_forward()
         use_ctx = self._pass_q is not None and self._uses_pass_q(forward_batch)
+        if use_ctx and self._dispatch is not None:
+            # All shards must choose before begin_shard_extend launches the
+            # first prefix collective. Keep that choice across every QSA layer.
+            meta = forward_batch.attn_cp_metadata
+            route = self._dispatch.choose(
+                forward_batch.extend_prefix_lens_cpu[: meta.bs],
+                forward_batch.extend_seq_lens_cpu[: meta.bs],
+                meta.per_rank_logical_token or meta.per_rank_actual_token,
+            )
+            self._pass_q = self._direct_q if route == "q" else self._inplace_kv
         pass_q = use_ctx and not self._pass_q.inplace
         sharded_extend = self._kv_shard_pool is not None and prepare_kv_shard_forward(
             pool=self._kv_shard_pool,
@@ -841,8 +878,6 @@ class QwenSparseAttnBackend(AttentionBackend):
             forward_batch=forward_batch,
             gather=not pass_q,
         )
-        if self._pass_q is not None:
-            self._pass_q.end_forward()
         if forward_batch.forward_mode.is_idle():
             self.forward_metadata = None
             return
@@ -1862,7 +1897,7 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     @staticmethod
     def _pad_extend_output(output: torch.Tensor, num_rows: int) -> torch.Tensor:
-        output = output.reshape(output.shape[0], -1)
+        output = output.flatten(1)
         if output.shape[0] == num_rows:
             return output
         if output.shape[0] > num_rows:
