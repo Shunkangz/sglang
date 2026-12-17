@@ -4131,6 +4131,7 @@ class LiveUpdateManager:
                     loaded_kernels=prep.loaded_kernels,
                     prev_graph_epoch=prev_ep,
                     new_graph_epoch=new_ep,
+                    worker_generation=expected_ranks[0][2] if expected_ranks else None,
                 )
             )
             self._remember_tree(new_d, prep.base_digest, bundle.raw_patch)
