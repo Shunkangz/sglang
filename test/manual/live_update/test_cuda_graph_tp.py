@@ -80,6 +80,8 @@ class TestCudaGraphTensorParallel(unittest.TestCase):
             model_path=ARGS.model_path,
             tp_size=ARGS.tp_size,
             disable_flashinfer_autotune=True,
+            cuda_graph_backend_prefill="disabled",
+            cuda_graph_backend_decode="full",
         )
         h = ARGS.intermediate_size // ARGS.tp_size
         cls.shapes = [[8, 2 * h], [256, 2 * h]]
@@ -180,10 +182,34 @@ class TestCudaGraphTensorParallel(unittest.TestCase):
             self.assertIn("another rank recaptures", r["plan"]["reasons"])
         self._assert_untouched()
 
+    def test_decode_recapture_and_undo(self):
+        # A single rank requesting recapture must move every rank to the new binding.
+        result = self._swap(recapture="if_needed", mismatch_on_rank=ARGS.tp_size - 1)
+        self.assertTrue(result["applied"])
+        self.assertTrue(result["recaptured"])
+        self.assertEqual(result["receipt"]["action"], "recapture")
+        try:
+            self.assertEqual(
+                self._per_rank(), [dict(silu=0, gelu=n) for n in self.silu_nodes]
+            )
+            changed = self._gen()
+            self.assertGreaterEqual(sum(a != b for a, b in zip(changed, self.base)), 12)
+        finally:
+            self.assertTrue(self._rpc(op="undo")["recaptured"])
+        self._assert_untouched()
+
+    def test_recapture_preflight_failure_leaves_all_graphs_live(self):
+        with self.assertRaisesRegex(
+            RuntimeError, "forced apply failure before recapture"
+        ):
+            self._swap(recapture="always", fail_apply_on_rank=ARGS.tp_size - 1)
+        self._assert_untouched()
+
     def test_clean_swap_patches_and_undoes_every_rank(self):
-        r = self._swap()
+        r = self._swap(recapture="if_needed")
         self.assertTrue(r["applied"], r["plan"]["reasons"])
         try:
+            self.assertFalse(r.get("recaptured"))
             self.assertEqual(r["plan"]["action"], "patch", r["plan"]["reasons"])
             swap = r["plan"]["swaps"][0]
             self.assertEqual(swap["pdl_safe"], swap["verified_pdl"] is not None)
