@@ -373,5 +373,30 @@ def test_scheduler_event_loops_skip_scheduling_while_live_update_gate_closed():
         )
 
 
+def test_bootstrap_avoids_network_tmpdir_for_isolated_copy(tmp_path, monkeypatch):
+    nfs_dir = tmp_path / "nfs_tmp"
+    local_dir = tmp_path / "local_tmp"
+    nfs_dir.mkdir()
+    local_dir.mkdir()
+    mounts = tmp_path / "proc_mounts"
+    mounts.write_text(
+        f"overlay / overlay rw 0 0\n"
+        f"10.0.0.1:/export {nfs_dir.resolve()} nfs4 rw 0 0\n"
+        f"/dev/nvme0n1 {local_dir.resolve()} ext4 rw 0 0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TMPDIR", str(nfs_dir))
+    monkeypatch.setattr(bootstrap.tempfile, "tempdir", None)
+    monkeypatch.setattr(bootstrap, "_LOCAL_FALLBACKS", (str(local_dir),))
+    chosen = bootstrap._select_work_parent(mounts_path=str(mounts))
+    assert chosen == local_dir.resolve()
+    assert os.environ["TMPDIR"] == str(nfs_dir)
+
+    # Local TMPDIR stays unchanged.
+    monkeypatch.setenv("TMPDIR", str(local_dir))
+    monkeypatch.setattr(bootstrap.tempfile, "tempdir", None)
+    assert bootstrap._select_work_parent(mounts_path=str(mounts)) == local_dir.resolve()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
