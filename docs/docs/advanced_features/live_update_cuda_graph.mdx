@@ -79,6 +79,24 @@ capture again with the original Python binding; it cannot reuse the old runner.
 If destructive capture or verification fails, stop serving and restart the
 engine. A failure inside a collective may require terminating the workers.
 
+#### Reduce warmups on recapture
+
+Set `recapture_warmup` on the same swap to choose how many eager forwards
+precede capture of an already recorded, non-maximum decode size. `2` (default)
+keeps the standard schedule, `1` runs one eager forward, and `0` skips the
+eager forward but retains device synchronization and a TP barrier. Use `0`
+only when all shape-specific kernels and workspaces are ready for capture.
+This does not reduce the number of captured graphs.
+
+Startup, undo, the first and largest buckets, new sizes, graph variants and
+captures that need warmup outputs still run twice. Reduced warmups are
+refused for profiled captures or attention backends with a state-reset hook.
+`capture_shapes` and `warmup_forwards` report actual backend counts on the
+reporting rank. `receipt.apply_ms` times the runner rebuild, not planning,
+cache flush, verification, or end-to-end downtime.
+
+### Activation checks
+
 The dense activation RPC checks distinct captured input sizes in addition to the
 explicit probe shapes. It reads `ActivationParams` from the old launch, not just
 the grid dimensions. It cannot infer shapes for arbitrary kernel ABIs. A changed

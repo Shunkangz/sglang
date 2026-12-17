@@ -12,6 +12,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphRollbackError,
     GraphUpdateRefused,
 )
+from sglang.srt.model_executor.runner_utils.recapture_warmup import decode_recapture
 
 
 @dataclass(frozen=True)
@@ -36,7 +37,8 @@ class DecodeSwap:
         )
 
 
-def _layout(model):
+def _layout(model, warmup):
+    from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
         FullCudaGraphBackend,
     )
@@ -58,7 +60,17 @@ def _layout(model):
         and model.prefill_cuda_graph_runner is not model.eager_runner
     ):
         raise GraphUpdateRefused("a decode recapture cannot update prefill graphs")
-    return type(runner.backend).__name__, tuple(runner.capture_bs)
+    if warmup < 2:
+        hook = getattr(runner.attn_backend, "on_after_cuda_graph_warmup", None)
+        if runner.enable_profile_cuda_graph or (
+            hook is not None
+            and getattr(hook, "__func__", None)
+            is not AttentionBackend.on_after_cuda_graph_warmup
+        ):
+            raise GraphUpdateRefused(
+                "profiling or stateful attention requires two warmups"
+            )
+    return type(runner.backend).__name__, tuple(runner.capture_bs), warmup
 
 
 def _inventory(registry, swap):
@@ -76,14 +88,16 @@ def _inventory(registry, swap):
     return len(entries), old, new
 
 
-def recapture_decode(step, model, prepare: Callable[[], DecodeSwap], flush_cache):
+def recapture_decode(
+    step, model, prepare: Callable[[], DecodeSwap], flush_cache, *, warmup=2
+):
     """Vote before entering collective forwards; never undo a released executable."""
     error = layout = None
     try:
         swap = prepare()
         if getattr(swap.module, swap.attr) is not swap.before:
             raise GraphUpdateRefused("the activation binding changed")
-        layout = _layout(model)
+        layout = _layout(model, warmup)
         graphs, old, new = _inventory(step.updater.registry, swap)
         if not old or new or swap.old_func == swap.new_func:
             raise GraphUpdateRefused(
@@ -112,9 +126,12 @@ def recapture_decode(step, model, prepare: Callable[[], DecodeSwap], flush_cache
     start = time.perf_counter()
     try:
         setattr(swap.module, swap.attr, swap.after)
-        model.recapture_decode_cuda_graph()
+        with decode_recapture(model, warmup) as stats:
+            model.recapture_decode_cuda_graph()
         elapsed = (time.perf_counter() - start) * 1e3
-        if _layout(model) != layout or _inventory(step.updater.registry, swap) != (
+        if _layout(model, warmup) != layout or _inventory(
+            step.updater.registry, swap
+        ) != (
             graphs,
             0,
             old,
@@ -129,4 +146,4 @@ def recapture_decode(step, model, prepare: Callable[[], DecodeSwap], flush_cache
         )
         raise GraphRollbackError(step.rollback_error)
     step.rollback_error = None
-    return swap, graphs, old, elapsed
+    return swap, graphs, old, elapsed, stats

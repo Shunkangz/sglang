@@ -183,20 +183,51 @@ class TestCudaGraphTensorParallel(unittest.TestCase):
         self._assert_untouched()
 
     def test_decode_recapture_and_undo(self):
-        # A single rank requesting recapture must move every rank to the new binding.
-        result = self._swap(recapture="if_needed", mismatch_on_rank=ARGS.tp_size - 1)
-        self.assertTrue(result["applied"])
-        self.assertTrue(result["recaptured"])
-        self.assertEqual(result["receipt"]["action"], "recapture")
-        try:
-            self.assertEqual(
-                self._per_rank(), [dict(silu=0, gelu=n) for n in self.silu_nodes]
-            )
-            changed = self._gen()
-            self.assertGreaterEqual(sum(a != b for a, b in zip(changed, self.base)), 12)
-        finally:
-            self.assertTrue(self._rpc(op="undo")["recaptured"])
-        self._assert_untouched()
+        reference = None
+        for warmup in (2, 1, 0):
+            with self.subTest(warmup=warmup):
+                # Exercise the default fallback on one rank, then force both
+                # reduced policies on exactly the same model and graph shapes.
+                options = (
+                    dict(recapture="if_needed", mismatch_on_rank=ARGS.tp_size - 1)
+                    if warmup == 2
+                    else dict(recapture="always", recapture_warmup=warmup)
+                )
+                result = self._swap(**options)
+                self.assertTrue(result["applied"])
+                self.assertTrue(result["recaptured"])
+                try:
+                    self.assertEqual(result["receipt"]["action"], "recapture")
+                    shapes = result["capture_shapes"]
+                    self.assertGreater(shapes, 1)
+                    self.assertEqual(
+                        result["warmup_forwards"], 2 + (shapes - 1) * warmup
+                    )
+                    print(
+                        "CAPTURE_STATS",
+                        warmup,
+                        shapes,
+                        result["warmup_forwards"],
+                        result["receipt"],
+                    )
+                    self.assertEqual(
+                        self._per_rank(),
+                        [dict(silu=0, gelu=n) for n in self.silu_nodes],
+                    )
+                    changed = self._gen()
+                    if reference is None:
+                        self.assertGreaterEqual(
+                            sum(a != b for a, b in zip(changed, self.base)), 12
+                        )
+                        reference = changed
+                    else:
+                        self.assertGreaterEqual(
+                            sum(a == b for a, b in zip(changed, reference)),
+                            len(reference) - 2,
+                        )
+                finally:
+                    self.assertTrue(self._rpc(op="undo")["recaptured"])
+                self._assert_untouched()
 
     def test_recapture_preflight_failure_leaves_all_graphs_live(self):
         with self.assertRaisesRegex(

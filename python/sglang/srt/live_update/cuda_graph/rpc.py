@@ -307,8 +307,12 @@ def _swap(step: GraphStep, p: dict, *, model_runner=None, flush_cache=None) -> d
     else:
         gp = _decide(step, p, inputs)
     if gp.release_graphs and p.get("recapture"):
-        swap, graphs, nodes, elapsed = recapture_decode(
-            step, model_runner, lambda: _prepare_decode_swap(step, p), flush_cache
+        swap, graphs, nodes, elapsed, stats = recapture_decode(
+            step,
+            model_runner,
+            lambda: _prepare_decode_swap(step, p),
+            flush_cache,
+            warmup=p.get("recapture_warmup", 2),
         )
         receipt = step.record_recapture(graphs, nodes, elapsed)
         _SITES.append(swap)
@@ -316,6 +320,8 @@ def _swap(step: GraphStep, p: dict, *, model_runner=None, flush_cache=None) -> d
             plan=msgspec.to_builtins(gp),
             applied=True,
             recaptured=True,
+            capture_shapes=stats.shapes,
+            warmup_forwards=stats.forwards,
             receipt=receipt.summary(),
         )
     return _commit(step, gp, p, site=(p.get("call_site"), p["new"]))
@@ -482,8 +488,7 @@ def handle(
         )
     _STEP = _STEP or GraphStep()
     if _STEP.rollback_error:
-        # A new plan must not overwrite a failed rollback. This development
-        # endpoint cannot perform the coordinated recapture itself.
+        # A new request must not overwrite a failed rollback or a lost runner.
         raise GraphRollbackError(_STEP.rollback_error)
     op = params["op"]
     if op not in _OPS:
@@ -494,6 +499,16 @@ def handle(
         op != "swap" or params["recapture"] not in ("if_needed", "always")
     ):
         raise ValueError("swap recapture must be 'if_needed' or 'always'")
+    if "recapture_warmup" in params:
+        steps = params["recapture_warmup"]
+        if (
+            "recapture" not in params
+            or type(steps) is not int
+            or steps not in (0, 1, 2)
+        ):
+            raise ValueError(
+                "recapture_warmup requires a recapture policy and 0, 1 or 2"
+            )
     idle = is_idle is None or is_idle()
     if "recapture" in params or op == "undo":
         undo_capture = (

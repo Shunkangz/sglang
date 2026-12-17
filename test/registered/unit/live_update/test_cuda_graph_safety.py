@@ -48,6 +48,11 @@ from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
 )
 from sglang.srt.live_update.cuda_graph.step import GraphStep  # noqa: E402
 from sglang.srt.live_update.kernels import KernelBuild  # noqa: E402
+from sglang.srt.model_executor.runner.shape_key import ShapeKey  # noqa: E402
+from sglang.srt.model_executor.runner_utils.recapture_warmup import (  # noqa: E402
+    decode_recapture,
+    warmup_iterations,
+)
 from sglang.test.ci.ci_register import register_cuda_ci  # noqa: E402
 from sglang.test.test_utils import CustomTestCase  # noqa: E402
 
@@ -86,6 +91,58 @@ class TestGraphCoordination(CustomTestCase):
         self.assertEqual(replace(meta, shape=(0, 3)).storage_numel(), 0)
         self.assertEqual(replace(meta, shape=(), stride=()).storage_numel(), 1)
 
+    def test_recapture_warmup_is_scoped_and_keeps_barriers(self):
+        model = SimpleNamespace(
+            decode_cuda_graph_runner=SimpleNamespace(capture_bs=[1, 2, 8])
+        )
+        runner = SimpleNamespace(model_runner=model, max_bs=8)
+        backend = Mock(_cuda_graph_runner=runner)
+
+        def runs(size, needs_output=False, **kwargs):
+            return list(
+                warmup_iterations(
+                    backend, ShapeKey(size, **kwargs), needs_output=needs_output
+                )
+            )
+
+        self.assertEqual(runs(1), [False, True])
+        for steps in (0, 1, 2):
+            with decode_recapture(model, steps) as stats:
+                self.assertEqual(runs(8), [False, True])
+                backend.reset_mock()
+                self.assertEqual(len(runs(2)), steps)
+                self.assertEqual(backend._tp_group.barrier.call_count, max(1, steps))
+                self.assertEqual(
+                    backend._device_module.synchronize.call_count, max(1, steps)
+                )
+                self.assertEqual((stats.shapes, stats.forwards), (2, 2 + steps))
+                self.assertEqual(runs(1, needs_output=True), [False, True])
+                self.assertEqual(runs(1, variant_label="lora"), [False, True])
+                self.assertEqual(runs(4), [False, True])  # not previously captured
+        with self.assertRaisesRegex(RuntimeError, "capture failed"):
+            with decode_recapture(model, 0):
+                runs(8)
+                raise RuntimeError("capture failed")
+        self.assertEqual(runs(1), [False, True])
+
+    def test_recapture_warmup_must_be_explicit(self):
+        with (
+            patch.object(rpc, "_STEP", GraphStep(Mock())),
+            patch.object(rpc.registry, "enabled", return_value=True),
+        ):
+            with self.assertRaisesRegex(ValueError, "recapture_warmup"):
+                rpc.handle(dict(op="swap", recapture_warmup=0, **PARAMS))
+            for value in (True, -1, 3, "1"):
+                with self.assertRaisesRegex(ValueError, "recapture_warmup"):
+                    rpc.handle(
+                        dict(
+                            op="swap",
+                            recapture="always",
+                            recapture_warmup=value,
+                            **PARAMS,
+                        )
+                    )
+
     def test_recapture_preflight_votes_before_releasing_graphs(self):
         step = GraphStep(Mock())
         model, flush = Mock(), Mock()
@@ -111,6 +168,7 @@ class TestGraphCoordination(CustomTestCase):
     def test_recapture_verification_failure_requires_restart(self):
         step = GraphStep(Mock())
         model = Mock()
+        model.decode_cuda_graph_runner.capture_bs = [1, 8]
         site = SimpleNamespace(fn=object())
         swap = recapture.DecodeSwap(site, "fn", site.fn, object(), 1, 2)
         with (
