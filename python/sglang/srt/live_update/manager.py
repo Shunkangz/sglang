@@ -1565,6 +1565,7 @@ class _CommittedEntry(msgspec.Struct, frozen=True, kw_only=True):
     prev_cohort_id: str = ""
     new_cohort_id: str = ""
     graph_generation: int = 0
+    worker_generation: Optional[int] = None
     previous_real_kernels: tuple[KernelBuild, ...] = ()
     activated_kernels: tuple[KernelBuild, ...] = ()
 
@@ -4172,6 +4173,7 @@ class LiveUpdateManager:
                     prev_cohort_id=prev_cohort,
                     new_cohort_id=new_cohort_id,
                     graph_generation=gen,
+                    worker_generation=expected_ranks[0][2] if expected_ranks else None,
                     previous_real_kernels=prev_real_kernels,
                     activated_kernels=prep.kernel_builds,
                 )
@@ -4344,14 +4346,16 @@ class LiveUpdateManager:
                 )
 
         expected_ranks = self._expected_ranks(roster)
+        cur_gen = expected_ranks[0][2] if expected_ranks else None
         if (
             rb_plan.kernel_paths
-            and entry.graph_generation
-            and entry.graph_generation != expected_ranks[0][2]
+            and entry.worker_generation is not None
+            and cur_gen is not None
+            and entry.worker_generation != cur_gen
         ):
             return self._fail(
-                f"kernel rollback spans a warm restart (committed gen={entry.graph_generation}, "
-                f"current gen={expected_ranks[0][2]}); invoke restart with target_digest={entry.prev_digest!r}",
+                f"kernel rollback spans a warm restart (committed gen={entry.worker_generation}, "
+                f"current gen={cur_gen}); invoke restart with target_digest={entry.prev_digest!r}",
                 plan=rb_plan,
             )
         rb_tx = uuid.uuid4().hex[:12]

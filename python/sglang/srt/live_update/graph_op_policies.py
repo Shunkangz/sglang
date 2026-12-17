@@ -368,6 +368,13 @@ def build_dense_activation_swaps(
                         raise GraphUpdateRefused(
                             f"activation launch changed at {r}x{c}"
                         )
+                    chk_out = torch.empty(r, c // 2, device="cuda", dtype=dtype)
+                    if not _same_activation_arg_layout(
+                        old_fn, new_fn, x, chk_out, op_name
+                    ):
+                        raise GraphUpdateRefused(
+                            f"activation argument layout changed at {r}x{c}"
+                        )
                     bad.extend(
                         canary(
                             [o_call],

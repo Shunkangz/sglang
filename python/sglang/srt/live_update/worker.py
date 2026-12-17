@@ -348,7 +348,9 @@ class SchedulerAdapter:
             if _act_mod is not None
             else None
         )
-        saved_silu_tables = dict(_act_tables) if isinstance(_act_tables, dict) else {}
+        saved_silu_tables: Optional[dict[Any, Any]] = (
+            dict(_act_tables) if isinstance(_act_tables, dict) else None
+        )
         if isinstance(_act_tables, dict) and _act_tables:
             pinned_lru.extend(_act_tables.values())
             _act_tables.clear()
@@ -476,7 +478,7 @@ class SchedulerAdapter:
             runner.graph_time_usage = st.graph_time_usage
         self._reset_glue()
         self.current_graph_epoch = st.epoch
-        if st.saved_silu_tables:
+        if st.saved_silu_tables is not None:
             import sys as _sys
 
             _act_mod = _sys.modules.get("sglang.kernels.ops.activation.activation")
