@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import gc
 import hashlib
 import logging
@@ -434,6 +435,30 @@ def drop_elastic_cuda_graph_state(
     current_platform.empty_cache()
 
 
+def _live_update_registered(tag: str):
+    """Lightweight conditional capture registration; avoids importing cuda_graph when disabled."""
+
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            if not envs.SGLANG_LIVE_UPDATE_CUDA_GRAPH.get():
+                return fn(*args, **kwargs)
+            from sglang.srt.live_update.cuda_graph.registry import (
+                enabled,
+                get_registry,
+            )
+
+            if not enabled():
+                return fn(*args, **kwargs)
+            with get_registry().scope(tag):
+                return fn(*args, **kwargs)
+
+        return wrapper
+
+    return deco
+
+
+@_live_update_registered("graphs")
 def capture_cuda_graphs(
     *,
     model_runner: ModelRunner,
@@ -518,6 +543,7 @@ def finalize_cuda_graph_capture(model_runner: ModelRunner) -> None:
         model_runner.canary_manager.mark_init_finished()
 
 
+@_live_update_registered("prefill")
 def capture_prefill_graph(
     *,
     model_runner: ModelRunner,
@@ -782,6 +808,7 @@ def capture_prefill_graph(
     return result(prefill_runner, mem_usage, capture_time)
 
 
+@_live_update_registered("decode")
 def capture_decode_graph(
     *, model_runner: ModelRunner, prefill_runner: Optional[BaseRunner] = None
 ) -> GraphCapture:

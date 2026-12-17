@@ -1,0 +1,152 @@
+---
+title: "Reusing CUDA graphs during live code updates"
+metatags:
+    description: "Test a kernel replacement on an idle development engine and verify or undo the resulting CUDA graph changes."
+---
+
+This experimental feature is off by default. It keeps editable copies of CUDA graphs
+captured by the engine. A compatible kernel change can reuse the original graph inputs
+and outputs instead of running the model forward again to capture every batch size.
+It does not reload installed packages or provide a production update endpoint.
+
+## Try the development example
+
+Use a CUDA build with `cuda.bindings` and the PyTorch graph capture-end hook.
+Set the flag **before** initializing the engine. Do not enable CUDA graph deduplication
+or restore graphs from a persistence archive: these graphs do not have trustworthy
+editable templates.
+
+```bash
+SGLANG_LIVE_UPDATE_CUDA_GRAPH=1 python scripts/playground/live_update_cuda_graph_demo.py \
+  --model-path Qwen/Qwen3-0.6B --out-dir /tmp/graph-demo
+```
+
+The example changes SiLU to GELU-tanh on purpose. Patched generations should change;
+undo should restore the baseline. Inspect `patch.json` for the plan and node counts
+and `summary.json` for generation comparisons. Run only on an idle development
+engine, with trusted launchers and no concurrent requests.
+
+| Decision | Meaning |
+| --- | --- |
+| `KEEP` | No affected launch was found. |
+| `PATCH` | Update compatible nodes in place. |
+| `REINSTANTIATE` | Install a replacement executable from an edited template. |
+| `RECAPTURE` | Do not apply the edit. The development RPC reports this decision; the caller must arrange recapture or restart. |
+
+For a kernel sweep, check `applied` before timing or undoing a swap or edit.
+If false, the demo exits with `plan.reasons` and shuts down the engine.
+`plan.action` describes the **plan**, not the outcome. A `PATCH` can install a
+new executable if an op needs a splice or the driver refuses an in-place update.
+`receipt.installed` counts replacements made by that operation. Neither a
+splice nor a new executable implies a full recapture.
+
+Use `op="bench", graphs=1, details=True` to inspect individual replay times.
+`us` covers only the sample, but `installed` counts **all** currently replaced
+executables with the requested tag. Each `details` item reports the zero-based
+`index` within that tag's current registry order, median `us` and `replaced`
+status. Indices are not stable across recaptures.
+
+Each swap or edit commits only when all participating ranks succeed. If swap A
+committed and swap B fails during apply, the failing rank rolls back its partial
+work and successful peers undo only B. After a clean rollback you can retry B
+or undo A. If rollback itself fails, stop using the engine and restart it:
+the development RPC cannot recapture the graphs.
+
+The dense activation RPC checks distinct captured input sizes in addition to the
+explicit probe shapes. It reads `ActivationParams` from the old launch, not just
+the grid dimensions. It cannot infer shapes for arbitrary kernel ABIs. A changed
+specialization or an unsupported activation layout requires recapture.
+
+### Programmatic dependent launch (PDL)
+
+In the activation RPC, `pdl_safe=True` **requests** that the updater retain
+programmatic input dependencies. It does not override verification. For the
+reviewed dense SiLU and GELU launchers and the separate SiLU demo build, the
+updater captures a producer followed by the replacement at each distinct
+captured shape. It compares replay with a synchronized reference and checks the
+consumer's function, launch configuration, dependency type and CUDA ports.
+
+If any shape lacks this evidence, or the canary is disabled, the updater
+converts incoming PDL edges to full dependencies and reinstantiates affected
+graphs. A replay mismatch requires recapture. The updater checks live edge
+signatures again before editing a graph. This check cannot prove that arbitrary
+device code waits before reading its inputs: the reviewed kernels use the same
+compile-time flag for the launch attribute and `PDLWaitPrimary`. Direct
+`KernelSwap` and `OpSwap` users must still establish that contract themselves
+or leave `pdl_safe` off.
+
+## Verify a complete graph
+
+For a deterministic single-rank test, supply a `ReplayCheck` for **each affected
+graph**. The eager function runs the entire updated forward, including neighboring
+operators. Return a tuple even for one output. For example, given a captured graph
+`g` computing `activation(x).neg()` into `y` and a verified replacement `swap`:
+
+```python
+from sglang.srt.live_update.cuda_graph.probe import ReplayCheck
+from sglang.srt.live_update.cuda_graph.spec import GraphAction
+from sglang.srt.live_update.cuda_graph.step import GraphStep
+
+step = GraphStep()
+decision = step.decide(plan=plan, swaps=[swap])
+if decision.action in (GraphAction.PATCH, GraphAction.REINSTANTIATE):
+    check = ReplayCheck(
+        reset=lambda: x.copy_(saved_input),
+        eager=lambda: (new_activation(x).neg(),),
+        outputs=(y,),
+    )
+    step.rebuild(replay_checks={g: check})
+    step.undo()  # restore the original executable after the test
+```
+
+Use isolated buffers. `reset` must restore every input and mutable state in place
+before eager, before replay and after verification. Outputs must be independent,
+write-only buffers: the check overwrites them before replay to detect missing
+stores. A byte mismatch or an exception rolls back the entire update. Do not use
+this check for collectives, RNG, live KV caches or other external side effects.
+It is opt-in because the updater cannot reconstruct the model's inputs or state.
+
+## Adapter responsibilities
+
+Pass the matching old and new builds to `rank.graph_swaps`. The adapter must
+identify every affected old CUDA module through `graph_kernels` and return exact
+function mappings through `graph_swaps`. Missing provenance or a launch from
+an affected module without a mapping prevents reuse. This is a module-level
+check: the adapter still owns source and header dependency discovery. Direct
+operator probes do not by themselves establish source coverage.
+
+## Finalize a verified update
+
+Pass the bindings returned by `adapter.activate` to `step.rebuild` even on
+`KEEP`: an eager-only binding can be needed for rollback without appearing in a
+graph. After **all ranks** verify the commit, while the engine is still idle,
+finalize on each rank with the same rollback depth:
+
+```python
+step.rebuild(previous_builds=previous)
+# After the verification barrier:
+result = step.finalize(
+    adapters=adapters,
+    loaded=loaded,  # complete rank-local mapping: KernelBuild -> resident bytes or None
+    active=active,  # all current bindings, including eager-only kernels
+    keep=1,
+    max_builds=8,
+    max_bytes=512 * 1024**2,
+)
+```
+
+`keep` counts the newest undo receipts to retain. Retiring older
+receipts is irreversible. The adapter must identify all modules of each build
+and unload only the build requested. Do not include staged builds still needed
+by another transaction as release candidates: pin them in `active`. Report
+deferred builds again in the next inventory. A hidden PyTorch executable can
+still reference a library after its last undo receipt is retired.
+
+Limits apply **after** cleanup to non-baseline builds. The byte limit uses
+adapter-reported sizes, not total GPU memory or `.so` file sizes. Unknown sizes
+under a byte limit or an exceeded limit produce `result.restart_reasons`; they
+never shorten rollback history. The parent must collect every rank's result and
+warm-restart the group on any restart request or finalization failure. This
+rank API does not itself restart workers. The development `retire` RPC checks
+the ranks' history depths but has no adapter inventory; its demo libraries still
+require explicit `release`.

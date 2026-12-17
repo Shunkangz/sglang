@@ -14,7 +14,8 @@ import linecache
 from pathlib import Path
 import sys
 import types
-from typing import Any, Sequence
+from typing import Any, Optional, Sequence
+import weakref
 
 import msgspec
 
@@ -255,6 +256,39 @@ def snapshot_triton_compiled_kernels() -> list[Any]:
     return pinned
 
 
+_TRITON_ARTIFACTS: dict[str, weakref.WeakValueDictionary] = defaultdict(
+    weakref.WeakValueDictionary
+)
+_TRITON_BUILD_ARTIFACTS: dict[
+    tuple[str, str], weakref.WeakValueDictionary
+] = defaultdict(weakref.WeakValueDictionary)
+
+
+def observe_triton_compiled_kernel(jit_obj: Any, compiled: Any) -> None:
+    """Record a loaded Triton ``CompiledKernel`` for graph module ownership & safe pinning."""
+    fn_handle = getattr(compiled, "function", None)
+    if not fn_handle:
+        return
+    try:
+        func_int = int(fn_handle)
+    except (TypeError, ValueError):
+        return
+    if not func_int:
+        return
+    mod_name = getattr(getattr(jit_obj, "fn", None), "__module__", "") or getattr(
+        jit_obj, "__module__", ""
+    )
+    if not mod_name or not mod_name.startswith("sglang."):
+        return
+    try:
+        _TRITON_ARTIFACTS[mod_name][func_int] = compiled
+        mod_obj = sys.modules.get(mod_name)
+        digest = getattr(mod_obj, "_lu_triton_digest", "") or "baseline"
+        _TRITON_BUILD_ARTIFACTS[(mod_name, digest)][func_int] = compiled
+    except TypeError:
+        pass
+
+
 def _clear_all_sglang_triton_caches() -> int:
     """Clear compiled Triton specializations across all loaded ``sglang.*`` modules so
     unchanged caller kernels (e.g. ``mla_buffer.py`` calling ``paged_rows.py``) recompile
@@ -282,6 +316,10 @@ class TritonKernelAdapter(KernelAdapter):
 
     def __init__(self) -> None:
         self._saved_state: dict[tuple[str, str], dict[str, Any]] = {}
+        self._pinned_builds: dict[tuple[str, str], dict[int, Any]] = {}
+        self._logical_builds: dict[str, KernelBuild] = {}
+        self._last_op_impls: dict[str, Any] = {}
+        self._last_unused_modules: tuple[int, ...] = ()
         self._tx_seq = 0
 
     def owns(self, path: str) -> bool:
@@ -377,7 +415,23 @@ class TritonKernelAdapter(KernelAdapter):
                     ]:
                         _triton_jit_function_registry.pop(rk, None)
                     _triton_jit_function_registry.update(st["registry"])
-                setattr(mod_obj, "_lu_triton_digest", st.get("prev_digest", ""))
+                prev_d = st.get("prev_digest", "")
+                setattr(mod_obj, "_lu_triton_digest", prev_d)
+                if prev_d:
+                    self._logical_builds[kb.name] = KernelBuild(
+                        name=kb.name,
+                        path=mod_file,
+                        digest=prev_d,
+                        family=self.family,
+                        is_baseline=False,
+                    )
+                else:
+                    self._logical_builds.pop(kb.name, None)
+                # Pin compiled artifacts before clearing caches so live/stashed graphs keep valid CUmodules.
+                if _TRITON_ARTIFACTS.get(mod_name):
+                    self._pinned_builds[(kb.name, kb.digest)] = dict(
+                        _TRITON_ARTIFACTS[mod_name]
+                    )
                 _clear_all_sglang_triton_caches()
                 continue
 
@@ -485,7 +539,21 @@ class TritonKernelAdapter(KernelAdapter):
                 "registry": prev_reg,
                 "prev_digest": getattr(mod_obj, "_lu_triton_digest", ""),
             }
+            # Pin previously compiled Triton kernels BEFORE cache clear so live graphs /
+            # undo receipts never lose their CUmodules to Python GC (`CompiledKernel.__del__`).
+            prev_artifacts = dict(
+                _TRITON_BUILD_ARTIFACTS.get((mod_name, prev_digest_before), {})
+            )
+            if mod_name in _TRITON_ARTIFACTS:
+                prev_artifacts.update(dict(_TRITON_ARTIFACTS[mod_name]))
+            if prev_artifacts:
+                existing = self._pinned_builds.setdefault(
+                    (kb.name, prev_digest_before), {}
+                )
+                existing.update(prev_artifacts)
+
             setattr(mod_obj, "_lu_triton_digest", kb.digest)
+            self._logical_builds[kb.name] = kb
             _clear_all_sglang_triton_caches()
             replaced.append(
                 KernelBuild(
@@ -511,3 +579,147 @@ class TritonKernelAdapter(KernelAdapter):
                 raise RuntimeError(
                     f"Triton kernel module {mod_name} digest mismatch: {actual!r} != {kb.digest!r}"
                 )
+
+    # ------------------------------------------------------------------
+    # PR #57046 CUDA Graph reuse & artifact lifetime integration
+    # ------------------------------------------------------------------
+
+    def snapshot_bindings(self, builds: Sequence[KernelBuild]) -> list[KernelBuild]:
+        out: list[KernelBuild] = []
+        for kb in builds:
+            if kb.family and kb.family != self.family:
+                continue
+            mod_name = _rel_to_mod_name(kb.name)
+            mod_obj = sys.modules.get(mod_name)
+            cur_digest = (
+                (getattr(mod_obj, "_lu_triton_digest", "") or "baseline")
+                if mod_obj is not None
+                else "unloaded"
+            )
+            out.append(
+                KernelBuild(
+                    name=kb.name,
+                    path=getattr(mod_obj, "__file__", "") or ""
+                    if mod_obj is not None
+                    else "",
+                    digest=cur_digest,
+                    family=self.family,
+                    is_baseline=(cur_digest in ("baseline", "unloaded")),
+                )
+            )
+        return out
+
+    def retire_undo_token(self, name: str, digest: str) -> None:
+        self._saved_state.pop((name, digest), None)
+
+    def loaded_inventory(self) -> dict[KernelBuild, Optional[int]]:
+        inv: dict[KernelBuild, Optional[int]] = {}
+        for (rel, dig), _arts in self._pinned_builds.items():
+            inv[
+                KernelBuild(
+                    name=rel,
+                    path=rel,
+                    digest=dig,
+                    family=self.family,
+                    is_baseline=(dig == "baseline"),
+                )
+            ] = None
+        for rel, kb in self._logical_builds.items():
+            inv[kb] = None
+        return inv
+
+    def active_builds(self) -> list[KernelBuild]:
+        return list(self._logical_builds.values())
+
+    def graph_communication(self, build: KernelBuild):
+        from sglang.srt.live_update.cuda_graph.spec import (
+            KernelCommunication,
+            is_collective,
+        )
+
+        if build.family and build.family != self.family:
+            return KernelCommunication.UNKNOWN
+        if is_collective(build.name):
+            return KernelCommunication.UNKNOWN
+        return KernelCommunication.LOCAL
+
+    def graph_kernels(self, builds: Sequence[KernelBuild]) -> list[Any]:
+        from sglang.srt.live_update.cuda_graph import driver
+        from sglang.srt.live_update.cuda_graph.spec import KernelRef
+
+        if not driver.available():
+            return []
+        refs: list[KernelRef] = []
+        seen: set[int] = set()
+        for kb in builds:
+            if kb.family and kb.family != self.family:
+                continue
+            mod_name = _rel_to_mod_name(kb.name)
+            # Union ALL live artifacts for this build (never let an older pinned snapshot
+            # shadow newly recompiled CUfunctions after rollback!).
+            arts: dict[int, Any] = {}
+            arts.update(self._pinned_builds.get((kb.name, kb.digest), {}))
+            arts.update(_TRITON_BUILD_ARTIFACTS.get((mod_name, kb.digest), {}))
+            if mod_name in _TRITON_ARTIFACTS:
+                mod_obj = sys.modules.get(mod_name)
+                cur_d = (
+                    (getattr(mod_obj, "_lu_triton_digest", "") or "baseline")
+                    if mod_obj is not None
+                    else ""
+                )
+                if cur_d == kb.digest:
+                    arts.update(dict(_TRITON_ARTIFACTS[mod_name]))
+            for func_int in arts:
+                if func_int and func_int not in seen:
+                    try:
+                        refs.append(
+                            KernelRef(name=driver.func_name(func_int), func=func_int)
+                        )
+                        seen.add(func_int)
+                    except Exception:
+                        continue
+        return refs
+
+    def graph_swaps(
+        self,
+        previous: Sequence[KernelBuild],
+        builds: Sequence[KernelBuild],
+        *,
+        communication: Any,
+        group: Any = None,
+        active_entries: Optional[Sequence[Any]] = None,
+    ) -> Optional[list[Any]]:
+        """Conservatively fail closed to RECAPTURE for Triton edits (cross-file inline helpers
+        and recompiled specializations require full caller-closure coverage before graph reuse)."""
+        self._last_op_impls = {}
+        self._last_unused_modules = ()
+        return None
+
+    def consume_graph_swap_extras(self) -> tuple[dict[str, Any], tuple[int, ...]]:
+        return dict(self._last_op_impls), tuple(self._last_unused_modules)
+
+    def release(self, builds: Sequence[KernelBuild]) -> list[KernelBuild]:
+        """Drop pinned Triton ``CompiledKernel`` refs so Triton's own ``__del__`` unloads CUmodules."""
+        import gc
+
+        released: list[KernelBuild] = []
+        for kb in builds:
+            if kb.is_baseline or (kb.family and kb.family != self.family):
+                continue
+            mod_name = _rel_to_mod_name(kb.name)
+            mod_obj = sys.modules.get(mod_name)
+            if mod_obj is not None and getattr(mod_obj, "_lu_triton_digest", "") == kb.digest:
+                continue
+            removed_pin = self._pinned_builds.pop((kb.name, kb.digest), None)
+            removed_ba = _TRITON_BUILD_ARTIFACTS.pop((mod_name, kb.digest), None)
+            dropped_funcs = set(removed_pin or ()) | set(removed_ba or ())
+            if mod_name in _TRITON_ARTIFACTS and dropped_funcs:
+                wmap = _TRITON_ARTIFACTS[mod_name]
+                for f_int in dropped_funcs:
+                    wmap.pop(f_int, None)
+            if removed_pin is not None or removed_ba is not None:
+                del removed_pin, removed_ba
+                released.append(kb)
+        if released:
+            gc.collect()
+        return released

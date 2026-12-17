@@ -598,7 +598,14 @@ def install_triton_provenance_hook() -> None:
         state = _STATE
         if state is not None and (state.general_armed or state.active_captures > 0):
             _record_triton_launch(state, self)
-        return run(self, *args, **kwargs)
+        result = run(self, *args, **kwargs)
+        if result is not None and hasattr(result, "function"):
+            cg_reg = sys.modules.get("sglang.srt.live_update.cuda_graph.registry")
+            if cg_reg is not None and getattr(cg_reg, "_REGISTRY", None) is not None:
+                km = sys.modules.get("sglang.srt.live_update.kernels")
+                if km is not None and hasattr(km, "observe_triton_compiled_kernel"):
+                    km.observe_triton_compiled_kernel(self, result)
+        return result
 
     _run._sglang_provenance = True
     jit_cls.run = _run

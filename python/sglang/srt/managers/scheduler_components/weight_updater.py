@@ -81,7 +81,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # The SchedulerWeightUpdaterManager methods Engine.collective_rpc may call.
-RPC_METHODS = ("save_remote_model", "save_sharded_model")
+RPC_METHODS = ("save_remote_model", "save_sharded_model", "live_update_cuda_graph")
 
 
 def _merge_checksum_payloads(role_payloads: List[Tuple[str, Dict]]) -> Dict:
@@ -724,6 +724,21 @@ class SchedulerWeightUpdaterManager:
             pattern=params["pattern"],
             max_size=params["max_size"],
         )
+
+    def live_update_cuda_graph(self, params):
+        # Development entry of the live_update.cuda_graph prototype; disallowed when
+        # the formal --enable-live-update control plane owns graph history.
+        if getattr(self.scheduler, "live_update_updater", None) is not None:
+            raise RuntimeError(
+                "live_update_cuda_graph development RPC cannot run alongside --enable-live-update; "
+                "use the /live_update endpoint instead"
+            )
+        from sglang.srt.live_update.cuda_graph import rpc
+
+        result = rpc.handle(
+            params, flush_cache=self.flush_cache, is_idle=self.is_fully_idle
+        )
+        logger.info("live_update_cuda_graph %s: %s", params.get("op"), result)
 
 
 def _is_later_dp_replica() -> bool:

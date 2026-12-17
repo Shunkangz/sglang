@@ -68,11 +68,44 @@ class _CudaJitRuntimeState:
         self.resident: dict[tuple[str, str], _ActiveBinding] = {}
         self.proxies: dict[str, _LiveJitModuleProxy] = {}
         self.baseline_digests: dict[str, str] = {}
+        self.module_refs: dict[tuple[str, str], list[Any]] = {}
+        self.staged: dict[str, dict[str, _ActiveBinding]] = {}
+        self.released_keys: set[tuple[str, str]] = set()
         self.extra_loads: int = 0
         self.hook_installed: bool = False
 
 
 _RUNTIME = _CudaJitRuntimeState()
+
+
+def _current_cuda_ctx_id() -> int:
+    try:
+        from sglang.srt.live_update.cuda_graph import driver
+
+        if not driver.available():
+            return 0
+        return int(driver.ok(driver.cu.cuCtxGetCurrent(), "cuCtxGetCurrent"))
+    except Exception:
+        return 0
+
+
+def _query_module_anchor_refs(module: Any) -> list[Any]:
+    """Query a loaded CUfunction via the opt-in anchor export without launching any kernel."""
+    qfn = getattr(module, "_lu_query_module_function", None)
+    if not callable(qfn):
+        return []
+    try:
+        handle = int(qfn())
+        if not handle:
+            return []
+        from sglang.srt.live_update.cuda_graph import driver
+        from sglang.srt.live_update.cuda_graph.spec import KernelRef
+
+        if not driver.available():
+            return []
+        return [KernelRef(name=driver.func_name(handle), func=handle)]
+    except Exception:
+        return []
 
 
 class _LiveJitExportProxy:
@@ -90,6 +123,13 @@ class _LiveJitExportProxy:
             rec.record_cuda_jit_call(self._sid)
         binding = _RUNTIME.active[self._sid]
         fn = getattr(binding.module, self._export)
+        cg_reg_mod = sys.modules.get("sglang.srt.live_update.cuda_graph.registry")
+        if cg_reg_mod is not None:
+            reg = getattr(cg_reg_mod, "_REGISTRY", None)
+            if reg is not None and reg.armed and reg._tags and not reg._suspended:
+                return reg.record_op(
+                    f"cuda_jit/{self._sid}/{self._export}", fn, *args, **kwargs
+                )
         return fn(*args, **kwargs)
 
 
@@ -343,6 +383,9 @@ def _on_load_jit(
         is_baseline=True,
     )
     binding = _ActiveBinding(module=module, build=kb, manifest=manifest)
+    # Do NOT query the CUDA anchor here: parallel_compile() may invoke _on_load_jit
+    # on a worker thread whose CUDA current device is not this rank's GPU. Query lazily
+    # on the rank main thread inside graph_kernels() keyed by CUDA context!
     with _RUNTIME.lock:
         _RUNTIME.active[sid] = binding
         _RUNTIME.resident[(sid, digest)] = binding
@@ -549,6 +592,8 @@ class CudaJitKernelAdapter(KernelAdapter):
         self._max_live_reloads = max_live_reloads
         self._compiler_timeout_s = compiler_timeout_s
         self._max_compile_workers = max(1, int(max_compile_workers))
+        self._last_op_impls: dict[str, Callable] = {}
+        self._last_unused_modules: tuple[int, ...] = ()
 
     def _resolve_live_jit_root(self) -> Path:
         if self._live_jit_root is not None:
@@ -839,6 +884,7 @@ class CudaJitKernelAdapter(KernelAdapter):
                         )
 
                     _RUNTIME.extra_loads += 1
+                    _RUNTIME.released_keys.discard((sid, kb.digest))
                     new_mod = self._load_so(str(so_p))
                     for exp in prev.manifest.exports:
                         if not hasattr(new_mod, exp):
@@ -900,6 +946,378 @@ class CudaJitKernelAdapter(KernelAdapter):
                     raise RuntimeError(
                         f"Active CUDA JIT specialization {sid!r} missing export {exp!r}"
                     )
+
+    # ------------------------------------------------------------------
+    # PR #57046 CUDA Graph reuse & safe library release integration
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _sid_of(build: KernelBuild) -> Optional[str]:
+        pfx = f"{CUDA_JIT_FAMILY}:"
+        if build.family != CUDA_JIT_FAMILY or not build.name.startswith(pfx):
+            return None
+        return build.name[len(pfx) :]
+
+    def snapshot_bindings(self, builds: Sequence[KernelBuild]) -> list[KernelBuild]:
+        """Read-only snapshot of currently active bindings for the SIDs in ``builds``."""
+        mine = [b for b in builds if b.family == CUDA_JIT_FAMILY]
+        if not mine:
+            return []
+        out: list[KernelBuild] = []
+        with _RUNTIME.lock:
+            for kb in mine:
+                sid = self._sid_of(kb)
+                if sid is None or sid not in _RUNTIME.active:
+                    raise RuntimeError(
+                        f"CUDA JIT specialization {kb.name!r} is not active on this rank"
+                    )
+                prev = _RUNTIME.active[sid]
+                out.append(
+                    KernelBuild(
+                        name=kb.name,
+                        path=prev.manifest.so_path,
+                        digest=prev.build.digest,
+                        family=CUDA_JIT_FAMILY,
+                        is_baseline=(
+                            prev.build.digest == _RUNTIME.baseline_digests.get(sid)
+                        ),
+                    )
+                )
+        return out
+
+    def stage_bindings(
+        self, tx_id: str, builds: Sequence[KernelBuild]
+    ) -> list[KernelBuild]:
+        """Validate & load candidate ``.so`` builds into resident storage without mutating ``_RUNTIME.active``."""
+        mine = [b for b in builds if b.family == CUDA_JIT_FAMILY]
+        if not mine:
+            return []
+        with _RUNTIME.lock:
+            staged_map: dict[str, _ActiveBinding] = {}
+            for kb in mine:
+                sid = self._sid_of(kb)
+                if sid is None:
+                    raise RuntimeError(f"Malformed CUDA JIT KernelBuild name: {kb.name!r}")
+                prev = _RUNTIME.active.get(sid)
+                if prev is None:
+                    raise RuntimeError(
+                        f"CUDA JIT specialization {sid!r} is not active on this rank"
+                    )
+                pinned = _RUNTIME.resident.get((sid, kb.digest))
+                if pinned is not None:
+                    staged_map[sid] = pinned
+                    continue
+                if kb.is_baseline:
+                    raise RuntimeError(
+                        f"Baseline CUDA JIT binding {(sid, kb.digest)!r} not pinned"
+                    )
+                if _RUNTIME.extra_loads >= self._max_live_reloads:
+                    raise RuntimeError(
+                        f"CUDA JIT live reload cap ({self._max_live_reloads}) reached; "
+                        "trigger WARM_RESTART to reclaim resident .so libraries"
+                    )
+                so_p = Path(kb.path)
+                if not so_p.is_file():
+                    raise RuntimeError(f"Missing CUDA JIT .so artifact: {so_p}")
+                sc_p = _sidecar_manifest_path(so_p)
+                sc_mf = load_manifest(sc_p) if sc_p.is_file() else None
+                actual_sha = _sha256_file(so_p)
+                d_parts = kb.digest.split(":")
+                if (
+                    len(d_parts) != 3
+                    or not d_parts[0]
+                    or not d_parts[1]
+                    or len(d_parts[2]) != 64
+                    or any(c not in "0123456789abcdef" for c in d_parts[2])
+                ):
+                    raise RuntimeError(
+                        f"Malformed CUDA JIT KernelBuild.digest (expected bk:dk:<64-hex>): {kb.digest!r}"
+                    )
+                if actual_sha != d_parts[2]:
+                    raise RuntimeError(
+                        f"CUDA JIT binary SHA256 mismatch vs prepared KernelBuild.digest: {so_p}"
+                    )
+                if sc_mf is not None:
+                    if (
+                        sc_mf.spec_id != sid
+                        or sc_mf.digest != kb.digest
+                        or not sc_mf.deps
+                        or actual_sha != sc_mf.binary_sha256
+                    ):
+                        raise RuntimeError(
+                            f"CUDA JIT sidecar manifest/SHA256 mismatch before dlopen: {so_p}"
+                        )
+                    new_mf = sc_mf
+                elif self._module_loader is None:
+                    raise RuntimeError(
+                        f"Missing required CUDA JIT sidecar manifest before dlopen: {sc_p}"
+                    )
+                else:
+                    new_mf = msgspec.structs.replace(
+                        prev.manifest,
+                        digest=kb.digest,
+                        so_path=str(so_p),
+                        binary_sha256=actual_sha,
+                    )
+                _RUNTIME.extra_loads += 1
+                _RUNTIME.released_keys.discard((sid, kb.digest))
+                new_mod = self._load_so(str(so_p))
+                for exp in prev.manifest.exports:
+                    if not hasattr(new_mod, exp):
+                        raise RuntimeError(
+                            f"Compiled CUDA JIT module {so_p} missing export {exp!r}"
+                        )
+                new_binding = _ActiveBinding(module=new_mod, build=kb, manifest=new_mf)
+                _RUNTIME.resident[(sid, kb.digest)] = new_binding
+                staged_map[sid] = new_binding
+            _RUNTIME.staged[tx_id] = staged_map
+        return list(mine)
+
+    def discard_staged_bindings(self, tx_id: str) -> None:
+        with _RUNTIME.lock:
+            _RUNTIME.staged.pop(tx_id, None)
+        self._last_op_impls.clear()
+        self._last_unused_modules = ()
+
+    def loaded_inventory(self) -> dict[KernelBuild, Optional[int]]:
+        """Complete rank-local resident CUDA JIT build inventory for ``GraphStep.finalize``."""
+        with _RUNTIME.lock:
+            return {
+                KernelBuild(
+                    name=b.build.name,
+                    path=b.manifest.so_path,
+                    digest=b.build.digest,
+                    family=CUDA_JIT_FAMILY,
+                    is_baseline=(
+                        b.build.digest == _RUNTIME.baseline_digests.get(sid)
+                    ),
+                ): None
+                for (sid, _), b in _RUNTIME.resident.items()
+            }
+
+    def active_builds(self) -> list[KernelBuild]:
+        """Currently active CUDA JIT bindings (eager + graph paths)."""
+        with _RUNTIME.lock:
+            return [
+                KernelBuild(
+                    name=b.build.name,
+                    path=b.manifest.so_path,
+                    digest=b.build.digest,
+                    family=CUDA_JIT_FAMILY,
+                    is_baseline=(
+                        b.build.digest == _RUNTIME.baseline_digests.get(sid)
+                    ),
+                )
+                for sid, b in _RUNTIME.active.items()
+            ]
+
+    def graph_communication(self, build: KernelBuild):
+        from sglang.srt.live_update.cuda_graph.spec import KernelCommunication
+        from sglang.srt.live_update.graph_op_policies import (
+            classify_cuda_jit_communication,
+        )
+
+        sid = self._sid_of(build)
+        if sid is None:
+            return KernelCommunication.UNKNOWN
+        with _RUNTIME.lock:
+            binding = _RUNTIME.resident.get((sid, build.digest)) or _RUNTIME.active.get(
+                sid
+            )
+        if binding is None:
+            return KernelCommunication.UNKNOWN
+        return classify_cuda_jit_communication(binding.manifest)
+
+    def graph_kernels(self, builds: Sequence[KernelBuild]) -> list[Any]:
+        """Return loaded ``KernelRef``s per build without launching any kernel."""
+        from sglang.srt.live_update.cuda_graph import driver
+        from sglang.srt.live_update.cuda_graph.registry import get_registry
+        from sglang.srt.live_update.cuda_graph.spec import KernelRef
+
+        ctx_id = _current_cuda_ctx_id()
+        refs: list[KernelRef] = []
+        seen_funcs: set[int] = set()
+        for kb in builds:
+            sid = self._sid_of(kb)
+            if sid is None:
+                continue
+            key = (sid, kb.digest)
+            ctx_key = (sid, kb.digest, ctx_id)
+            with _RUNTIME.lock:
+                cached = list(_RUNTIME.module_refs.get(ctx_key, ()))
+                binding = _RUNTIME.resident.get(key)
+            if not cached and binding is not None:
+                cached = _query_module_anchor_refs(binding.module)
+                if cached:
+                    with _RUNTIME.lock:
+                        _RUNTIME.module_refs[ctx_key] = list(cached)
+            # Also collect CUfunctions from recorded OpSites if this build is currently active.
+            if not cached and driver.available():
+                with _RUNTIME.lock:
+                    is_active = (
+                        sid in _RUNTIME.active
+                        and _RUNTIME.active[sid].build.digest == kb.digest
+                    )
+                if is_active:
+                    pfx = f"cuda_jit/{sid}/"
+                    found: list[KernelRef] = []
+                    seen_mods: set[int] = set()
+                    for entry in get_registry().entries():
+                        for site in entry.sites:
+                            if not site.region_signature and site.op.startswith(pfx):
+                                for node in site.nodes:
+                                    if driver.is_kernel_node(node):
+                                        kn = driver.kernel_node_at(node)
+                                        mod_h = driver.func_module(kn.func)
+                                        if mod_h not in seen_mods:
+                                            seen_mods.add(mod_h)
+                                            found.append(
+                                                KernelRef(name=kn.name, func=kn.func)
+                                            )
+                    if found:
+                        cached = found
+                        with _RUNTIME.lock:
+                            _RUNTIME.module_refs[ctx_key] = list(found)
+            for ref in cached:
+                if ref.func and ref.func not in seen_funcs:
+                    seen_funcs.add(ref.func)
+                    refs.append(ref)
+        return refs
+
+    def graph_swaps(
+        self,
+        previous: Sequence[KernelBuild],
+        builds: Sequence[KernelBuild],
+        *,
+        communication: Any,
+        group: Any = None,
+        active_entries: Optional[Sequence[Any]] = None,
+    ) -> Optional[list[Any]]:
+        """Derive and canary-verify ``GraphSwap`` replacements for staged CUDA JIT builds."""
+        from sglang.srt.live_update.cuda_graph import driver
+        from sglang.srt.live_update.cuda_graph.registry import get_registry
+        from sglang.srt.live_update.graph_op_policies import build_cuda_jit_graph_swaps
+
+        self._last_op_impls = {}
+        self._last_unused_modules = ()
+        if not driver.available() or len(previous) != len(builds):
+            return None
+
+        entries = (
+            list(active_entries)
+            if active_entries is not None
+            else get_registry().entries()
+        )
+        all_swaps: list[Any] = []
+        unused_mods: set[int] = set()
+        op_impls: dict[str, Callable] = {}
+
+        for old_b, new_b in zip(previous, builds, strict=True):
+            sid = self._sid_of(old_b)
+            if sid is None or sid != self._sid_of(new_b):
+                return None
+            with _RUNTIME.lock:
+                old_binding = _RUNTIME.resident.get((sid, old_b.digest))
+                new_binding = _RUNTIME.resident.get((sid, new_b.digest))
+            if old_binding is None or new_binding is None:
+                return None
+            old_refs = self.graph_kernels([old_b])
+            if not old_refs:
+                return None
+            old_mods = {driver.func_module(r.func) for r in old_refs if r.func}
+            if not old_mods:
+                return None
+
+            swaps, impls = build_cuda_jit_graph_swaps(
+                sid=sid,
+                manifest=old_binding.manifest,
+                old_module=old_binding.module,
+                new_module=new_binding.module,
+                old_modules=old_mods,
+                active_entries=entries,
+                communication=communication,
+            )
+            if swaps is None:
+                return None
+            if not swaps:
+                # Verified 0 nodes in active_entries belong to old_mods -> eager-only KEEP.
+                unused_mods.update(old_mods)
+                continue
+            for sw in swaps:
+                all_swaps.append(
+                    msgspec.structs.replace(
+                        sw, source_modules=tuple(sorted(old_mods))
+                    )
+                )
+            op_impls.update(impls)
+
+        self._last_op_impls = op_impls
+        self._last_unused_modules = tuple(sorted(unused_mods))
+        return all_swaps
+
+    def consume_graph_swap_extras(self) -> tuple[dict[str, Callable], tuple[int, ...]]:
+        """Return ``(op_impls, verified_unused_modules)`` produced by the latest ``graph_swaps``."""
+        return dict(self._last_op_impls), tuple(self._last_unused_modules)
+
+    @staticmethod
+    def _so_is_mapped(so_path: str) -> bool:
+        if not so_path:
+            return False
+        try:
+            real = str(Path(so_path).resolve())
+            with open("/proc/self/maps", "r", encoding="utf-8", errors="ignore") as f:
+                return any(real in line or so_path in line for line in f)
+        except OSError:
+            return False
+
+    def release(self, builds: Sequence[KernelBuild]) -> list[KernelBuild]:
+        """Safely unload unreferenced non-baseline CUDA JIT modules via TVM-FFI ``unload_jit``."""
+        import gc
+
+        released: list[KernelBuild] = []
+        for kb in builds:
+            sid = self._sid_of(kb)
+            if sid is None or kb.is_baseline:
+                continue
+            key = (sid, kb.digest)
+            with _RUNTIME.lock:
+                cur = _RUNTIME.active.get(sid)
+                if cur is not None and cur.build.digest == kb.digest:
+                    continue
+                if any(
+                    sid in sm and sm[sid].build.digest == kb.digest
+                    for sm in _RUNTIME.staged.values()
+                ):
+                    continue
+                binding = _RUNTIME.resident.pop(key, None)
+                if binding is None:
+                    continue
+                for rk in [k for k in list(_RUNTIME.module_refs) if k[:2] == key]:
+                    _RUNTIME.module_refs.pop(rk, None)
+
+            mod = binding.module
+            so_path = binding.manifest.so_path
+            del binding
+            self._last_op_impls.clear()
+            if self._module_loader is None:
+                from sglang.kernels.jit.utils.compile.loader import unload_jit
+
+                unload_jit(mod)
+            del mod
+            gc.collect()
+
+            unmapped = (
+                True
+                if self._module_loader is not None
+                else not self._so_is_mapped(so_path)
+            )
+            if unmapped:
+                with _RUNTIME.lock:
+                    if key not in _RUNTIME.released_keys:
+                        _RUNTIME.released_keys.add(key)
+                        _RUNTIME.extra_loads = max(0, _RUNTIME.extra_loads - 1)
+                released.append(kb)
+        return released
 
 
 def _main(argv: Optional[Sequence[str]] = None) -> int:

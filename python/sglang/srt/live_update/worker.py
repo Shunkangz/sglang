@@ -42,6 +42,7 @@ class _StashedGraphBundle:
     prefill_attention_backend_str: Optional[str] = None
     decode_attention_backend_str: Optional[str] = None
     named_buffers_sig: tuple = ()
+    saved_silu_tables: dict[Any, Any] = None  # type: ignore[assignment]
 
 
 class SchedulerAdapter:
@@ -339,6 +340,18 @@ class SchedulerAdapter:
         self._alt_capture_stream = None
         pinned_lru: list[Any] = []
         stages.clear_sglang_lru_caches(pinned_cuda_tensors=pinned_lru)
+        import sys as _sys
+
+        _act_mod = _sys.modules.get("sglang.kernels.ops.activation.activation")
+        _act_tables = (
+            getattr(_act_mod, "_silu_rounding_tables", None)
+            if _act_mod is not None
+            else None
+        )
+        saved_silu_tables = dict(_act_tables) if isinstance(_act_tables, dict) else {}
+        if isinstance(_act_tables, dict) and _act_tables:
+            pinned_lru.extend(_act_tables.values())
+            _act_tables.clear()
         runner = self.runner
         active_slot = get_resources().graph_tms_slot
         active_tag = get_graph_memory_saver_tag()
@@ -372,6 +385,7 @@ class SchedulerAdapter:
                 runner, "decode_attention_backend_str", None
             ),
             named_buffers_sig=_named_buffers_signature(),
+            saved_silu_tables=saved_silu_tables,
         )
         self._stashed_graph = st
         for comm in self._live_custom_ar_v2_comms():
@@ -462,6 +476,18 @@ class SchedulerAdapter:
             runner.graph_time_usage = st.graph_time_usage
         self._reset_glue()
         self.current_graph_epoch = st.epoch
+        if st.saved_silu_tables:
+            import sys as _sys
+
+            _act_mod = _sys.modules.get("sglang.kernels.ops.activation.activation")
+            _act_tables = (
+                getattr(_act_mod, "_silu_rounding_tables", None)
+                if _act_mod is not None
+                else None
+            )
+            if isinstance(_act_tables, dict):
+                _act_tables.clear()
+                _act_tables.update(st.saved_silu_tables)
         owner = st.decode_runner or st.prefill_runner or st.eager_runner
         if owner is not None and hasattr(owner, "__dict__"):
             owner.__dict__.setdefault("_lu_triton_pins", list(st.pinned_triton_kernels))
@@ -520,11 +546,22 @@ class SchedulerAdapter:
 
 
 def init_rank(scheduler: Scheduler, rank: int) -> tuple[SchedulerAdapter, RankUpdater]:
+    from sglang.srt.environ import envs
     from sglang.srt.live_update.cuda_jit_adapter import CudaJitKernelAdapter
     from sglang.srt.live_update.state_guard import StateGuard, register_builtin_resets
 
     recorder.bind_process(recorder.ProcessRole.RANK, rank)
     adapter = SchedulerAdapter(scheduler)
+    graph_state = None
+    if envs.SGLANG_LIVE_UPDATE_CUDA_GRAPH.get():
+        from sglang.srt.live_update.cuda_graph import driver as cg_driver
+        from sglang.srt.live_update.graph_lifecycle import RankGraphState
+
+        if cg_driver.available():
+            graph_state = RankGraphState(
+                generation=recorder.generation(),
+                runner_fn=lambda: adapter.runner,
+            )
     updater = RankUpdater(
         rank=rank,
         generation=recorder.generation(),
@@ -532,6 +569,7 @@ def init_rank(scheduler: Scheduler, rank: int) -> tuple[SchedulerAdapter, RankUp
         kernels=(TritonKernelAdapter(), CudaJitKernelAdapter()),
         snapshot_fn=recorder.serving_snapshot,
         state_guard=StateGuard(scheduler),
+        graph_state=graph_state,
     )
     register_builtin_resets(updater.resets, scheduler)
     return adapter, updater

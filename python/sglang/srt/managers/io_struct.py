@@ -2742,6 +2742,7 @@ class LiveUpdateReqOutput(BaseReq, kw_only=True):
     error_code: str = ""
     tree_digest: str = ""
     level: str = ""
+    graph_action: str = ""
     reload_weights: bool = False
     invalidate_graph_archive: bool = False
     plan: Optional[Dict[str, Any]] = None
@@ -2756,6 +2757,7 @@ class LiveUpdateWorkerReqInput(BaseReq, kw_only=True):
     files: Dict[str, Optional[str]] = {}
     plan_payload: Optional[Dict[str, Any]] = None
     kernel_builds_payload: List[Dict[str, Any]] = []
+    graph_payload: Optional[Dict[str, Any]] = None
 
 
 class LiveUpdateWorkerReqOutput(BaseReq, kw_only=True):

@@ -161,6 +161,7 @@ class HttpWorkerSupervisor:
         files=None,
         plan=None,
         kernel_builds=(),
+        graph_command=None,
     ):
         outputs = self._request(
             deadline_s,
@@ -170,6 +171,11 @@ class HttpWorkerSupervisor:
             files=dict(files or {}),
             plan_payload=msgspec.to_builtins(plan) if plan is not None else None,
             kernel_builds_payload=msgspec.to_builtins(list(kernel_builds)),
+            graph_payload=(
+                msgspec.to_builtins(graph_command)
+                if graph_command is not None
+                else None
+            ),
         )
         return decode_rank_step_replies(outputs)
 
@@ -378,6 +384,7 @@ def wire_http_server(
         and graph.prefill.backend in (Backend.BREAKABLE, Backend.DISABLED)
         and not bool(get_observability().forward_hooks)
     )
+    from sglang.srt.environ import envs
     from sglang.srt.live_update.cuda_jit_adapter import CudaJitKernelAdapter
 
     manager = LiveUpdateManager(
@@ -392,6 +399,7 @@ def wire_http_server(
         allow_live_runtime=True,
         require_state_guard=True,
         backend_certified=can_rebuild,
+        graph_update_enabled=bool(envs.SGLANG_LIVE_UPDATE_CUDA_GRAPH.get()),
     )
     tokenizer.live_update_admission = Admission(tokenizer)
     app.add_middleware(LiveUpdateMiddleware, admission=tokenizer.live_update_admission)
