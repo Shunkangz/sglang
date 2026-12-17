@@ -15,7 +15,7 @@ from sglang.kernels.ops.activation.activation import (  # noqa: E402
     gelu_tanh_and_mul,
     silu_and_mul,
 )
-from sglang.srt.live_update.cuda_graph import driver, rank, rpc  # noqa: E402
+from sglang.srt.live_update.cuda_graph import driver, rank, recapture, rpc  # noqa: E402
 from sglang.srt.live_update.cuda_graph.capture import _warmup_key  # noqa: E402
 from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     ReplayCheck,
@@ -48,6 +48,11 @@ from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
 )
 from sglang.srt.live_update.cuda_graph.step import GraphStep  # noqa: E402
 from sglang.srt.live_update.kernels import KernelBuild  # noqa: E402
+from sglang.srt.model_executor.runner.shape_key import ShapeKey  # noqa: E402
+from sglang.srt.model_executor.runner_utils.recapture_warmup import (  # noqa: E402
+    decode_recapture,
+    warmup_iterations,
+)
 from sglang.test.ci.ci_register import register_cuda_ci  # noqa: E402
 from sglang.test.test_utils import CustomTestCase  # noqa: E402
 
@@ -85,6 +90,108 @@ class TestGraphCoordination(CustomTestCase):
         self.assertEqual(replace(meta, stride=(0, 1)).storage_numel(), 3)
         self.assertEqual(replace(meta, shape=(0, 3)).storage_numel(), 0)
         self.assertEqual(replace(meta, shape=(), stride=()).storage_numel(), 1)
+
+    def test_recapture_warmup_is_scoped_and_keeps_barriers(self):
+        model = SimpleNamespace(
+            decode_cuda_graph_runner=SimpleNamespace(capture_bs=[1, 2, 8])
+        )
+        runner = SimpleNamespace(model_runner=model, max_bs=8)
+        backend = Mock(_cuda_graph_runner=runner)
+
+        def runs(size, needs_output=False, **kwargs):
+            return list(
+                warmup_iterations(
+                    backend, ShapeKey(size, **kwargs), needs_output=needs_output
+                )
+            )
+
+        self.assertEqual(runs(1), [False, True])
+        for steps in (0, 1, 2):
+            with decode_recapture(model, steps) as stats:
+                self.assertEqual(runs(8), [False, True])
+                backend.reset_mock()
+                self.assertEqual(len(runs(2)), steps)
+                self.assertEqual(backend._tp_group.barrier.call_count, max(1, steps))
+                self.assertEqual(
+                    backend._device_module.synchronize.call_count, max(1, steps)
+                )
+                self.assertEqual((stats.shapes, stats.forwards), (2, 2 + steps))
+                self.assertEqual(runs(1, needs_output=True), [False, True])
+                self.assertEqual(runs(1, variant_label="lora"), [False, True])
+                self.assertEqual(runs(4), [False, True])  # not previously captured
+        with self.assertRaisesRegex(RuntimeError, "capture failed"):
+            with decode_recapture(model, 0):
+                runs(8)
+                raise RuntimeError("capture failed")
+        self.assertEqual(runs(1), [False, True])
+
+    def test_recapture_warmup_must_be_explicit(self):
+        with (
+            patch.object(rpc, "_STEP", GraphStep(Mock())),
+            patch.object(rpc.registry, "enabled", return_value=True),
+        ):
+            with self.assertRaisesRegex(ValueError, "recapture_warmup"):
+                rpc.handle(dict(op="swap", recapture_warmup=0, **PARAMS))
+            for value in (True, -1, 3, "1"):
+                with self.assertRaisesRegex(ValueError, "recapture_warmup"):
+                    rpc.handle(
+                        dict(
+                            op="swap",
+                            recapture="always",
+                            recapture_warmup=value,
+                            **PARAMS,
+                        )
+                    )
+
+    def test_recapture_preflight_votes_before_releasing_graphs(self):
+        step = GraphStep(Mock())
+        model, flush = Mock(), Mock()
+        site = SimpleNamespace(fn=object())
+        swap = recapture.DecodeSwap(site, "fn", site.fn, object(), 1, 2)
+        layout = ("full", (1, 8))
+        with (
+            patch.object(recapture, "_layout", return_value=layout),
+            patch.object(recapture, "_inventory", return_value=(2, 4, 0)),
+            patch.object(
+                rank,
+                "control_gather",
+                return_value=[(layout, None), (None, "peer refused")],
+            ),
+            self.assertRaisesRegex(GraphUpdateRefused, "peer refused"),
+        ):
+            recapture.recapture_decode(step, model, lambda: swap, flush)
+        model.recapture_decode_cuda_graph.assert_not_called()
+        flush.assert_not_called()
+        self.assertIs(site.fn, swap.before)
+        self.assertIsNone(step.rollback_error)
+
+    def test_recapture_verification_failure_requires_restart(self):
+        step = GraphStep(Mock())
+        model = Mock()
+        model.decode_cuda_graph_runner.capture_bs = [1, 8]
+        site = SimpleNamespace(fn=object())
+        swap = recapture.DecodeSwap(site, "fn", site.fn, object(), 1, 2)
+        with (
+            patch.object(recapture, "_layout", return_value=("full", (1, 8))),
+            patch.object(recapture, "_inventory", return_value=(2, 4, 0)),
+            patch.object(rank, "control_gather", side_effect=lambda x: [x]),
+            self.assertRaisesRegex(GraphRollbackError, "coverage changed"),
+        ):
+            recapture.recapture_decode(step, model, lambda: swap, lambda: True)
+        model.recapture_decode_cuda_graph.assert_called_once()
+        self.assertIn("restart", step.rollback_error)
+        self.assertEqual(step.pending, 0)
+
+    def test_recapture_refuses_unreproducible_graph_edits(self):
+        step = GraphStep(Mock())
+        step.graph_plan = GraphPlan(action=GraphAction.PATCH)
+        step.updater.apply.return_value.action = GraphAction.PATCH
+        step.rebuild()
+        with self.assertRaisesRegex(GraphUpdateRefused, "undo history"):
+            rpc._prepare_decode_swap(step, PARAMS)
+        step.retire()
+        with self.assertRaisesRegex(GraphUpdateRefused, "graph edits"):
+            rpc._prepare_decode_swap(step, PARAMS)
 
     def test_bench_details_cover_only_sampled_graphs(self):
         step = GraphStep(Mock())

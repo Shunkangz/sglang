@@ -185,6 +185,7 @@ class GraphStep:
         self.graph_plan: Optional[GraphPlan] = None
         self.rollback_error: Optional[str] = None
         self._receipts: list[GraphReceipt] = []
+        self.has_retired_graph_edits = False
 
     def decide(
         self,
@@ -242,9 +243,31 @@ class GraphStep:
         self._receipts.append(receipt)
         return receipt
 
-    def undo(self) -> GraphReceipt:
+    def record_recapture(
+        self, graphs: int, nodes: int, elapsed_ms: float
+    ) -> GraphReceipt:
+        """Record a completed RPC recapture. No old executable survives it."""
+        from sglang.srt.live_update.cuda_graph.updater import GraphReceipt
+
+        receipt = GraphReceipt(
+            action=GraphAction.RECAPTURE,
+            graphs=graphs,
+            nodes=nodes,
+            apply_ms=elapsed_ms,
+        )
+        self._receipts.append(receipt)
+        return receipt
+
+    def undo(self, *, recapture: Optional[Callable[[], None]] = None) -> GraphReceipt:
         receipt = self._receipts[-1]
-        self.updater.undo(receipt)
+        if recapture is not None:
+            if receipt.action is not GraphAction.RECAPTURE:
+                raise GraphUpdateRefused("expected a recapture receipt")
+            recapture()
+        elif receipt.action is GraphAction.RECAPTURE and receipt.graphs:
+            raise GraphUpdateRefused("undo requires another decode recapture")
+        else:
+            self.updater.undo(receipt)
         return self._receipts.pop()
 
     @property
@@ -260,6 +283,9 @@ class GraphStep:
         n = max(len(self._receipts) - keep, 0)
         for receipt in self._receipts[:n]:
             self.updater.retire(receipt)
+            if receipt.action in (GraphAction.PATCH, GraphAction.REINSTANTIATE):
+                # The RPC cannot reconstruct arbitrary permanent graph-only edits.
+                self.has_retired_graph_edits = True
         del self._receipts[:n]
         return n
 
