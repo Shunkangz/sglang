@@ -108,6 +108,7 @@ class WarmRestartCoordinator:
         rebuild_http_handlers_fn: Optional[Callable[[Any, Any], None]] = None,
         kill_fn: Callable[[int, int], None] = os.kill,
         reap_fn: Optional[Callable[[int], None]] = None,
+        on_teardown_state_fn: Optional[Callable[[bool], None]] = None,
     ) -> None:
         self._handles = handles
         self._port_args_factory = port_args_factory
@@ -120,6 +121,7 @@ class WarmRestartCoordinator:
         self._rebuild_http_handlers_fn = rebuild_http_handlers_fn
         self._kill_fn = kill_fn
         self._reap_fn = reap_fn
+        self._on_teardown_state_fn = on_teardown_state_fn
 
     @property
     def generation(self) -> int:
@@ -165,19 +167,25 @@ class WarmRestartCoordinator:
             self._handles.watchdog.stop()
 
         old_pids = self.collect_old_worker_pids()
-        killed_pids = terminate_worker_group_simultaneously(
-            old_pids, kill_fn=self._kill_fn, reap_fn=self._reap_fn
-        )
+        if self._on_teardown_state_fn is not None:
+            self._on_teardown_state_fn(True)
+        try:
+            killed_pids = terminate_worker_group_simultaneously(
+                old_pids, kill_fn=self._kill_fn, reap_fn=self._reap_fn
+            )
 
-        # Allocate next worker generation and publish env BEFORE refreshing daemon or spawning workers!
-        next_gen = self._handles.generation + 1
-        os.environ["SGLANG_LIVE_UPDATE_GEN"] = str(next_gen)
-        os.environ["SGLANG_LIVE_UPDATE_WEIGHT_DIGEST"] = weight_digest
-        os.environ["SGLANG_LIVE_UPDATE_WEIGHT_GEN"] = str(wc_gen)
-        if not reuse_wc and refresh is not None:
-            refresh(weight_digest, wc_gen)
-            tracker.active_weight_digest = weight_digest
-            tracker.generation = wc_gen
+            # Allocate next worker generation and publish env BEFORE refreshing daemon or spawning workers!
+            next_gen = self._handles.generation + 1
+            os.environ["SGLANG_LIVE_UPDATE_GEN"] = str(next_gen)
+            os.environ["SGLANG_LIVE_UPDATE_WEIGHT_DIGEST"] = weight_digest
+            os.environ["SGLANG_LIVE_UPDATE_WEIGHT_GEN"] = str(wc_gen)
+            if not reuse_wc and refresh is not None:
+                refresh(weight_digest, wc_gen)
+                tracker.active_weight_digest = weight_digest
+                tracker.generation = wc_gen
+        finally:
+            if self._on_teardown_state_fn is not None:
+                self._on_teardown_state_fn(False)
 
         sargs = self._handles.server_args
         new_port_args = self._port_args_factory(sargs)

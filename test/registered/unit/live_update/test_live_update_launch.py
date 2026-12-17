@@ -398,5 +398,24 @@ def test_bootstrap_avoids_network_tmpdir_for_isolated_copy(tmp_path, monkeypatch
     assert bootstrap._select_work_parent(mounts_path=str(mounts)) == local_dir.resolve()
 
 
+def test_sigquit_ignored_only_during_live_update_teardown(monkeypatch):
+    from sglang.srt.managers import tokenizer_manager as tm_mod
+
+    killed: list[int] = []
+    dumped: list[bool] = []
+    fake_tm = SimpleNamespace(
+        _live_update_teardown_active=True,
+        _subprocess_watchdog=None,
+        dump_requests_before_crash=lambda: dumped.append(True),
+    )
+    monkeypatch.setattr(tm_mod, "kill_process_tree", lambda pid: killed.append(pid))
+    handler = tm_mod.SignalHandler(fake_tm)
+    handler.running_phase_sigquit_handler()
+    assert not killed and not dumped
+    fake_tm._live_update_teardown_active = False
+    handler.running_phase_sigquit_handler()
+    assert len(killed) == 1 and dumped == [True]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
