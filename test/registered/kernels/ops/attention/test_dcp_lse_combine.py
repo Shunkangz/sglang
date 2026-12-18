@@ -196,10 +196,8 @@ class TestLSECombineEdgeCases(CustomTestCase):
 
     def test_empty_partial_into_strided_out(self):
         """A -inf (empty) partial gets zero weight; LSE and out may be strided."""
-        from sglang.kernels.ops.attention.dcp_kernels import (
-            _lse_weighted_combine_cpu,
-            dcp_lse_combine_triton,
-        )
+        from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
+        from sglang.test.kernels.dcp import lse_weighted_combine_cpu
 
         torch.manual_seed(0)
         N, B, H_local, D = 3, 6, 4, 64
@@ -217,8 +215,8 @@ class TestLSECombineEdgeCases(CustomTestCase):
             outputs, lses, return_lse=True, out=out[..., :D]
         )
 
-        expected = _lse_weighted_combine_cpu(outputs.cpu(), lses.cpu())
-        expected[:2] = _lse_weighted_combine_cpu(
+        expected = lse_weighted_combine_cpu(outputs.cpu(), lses.cpu())
+        expected[:2] = lse_weighted_combine_cpu(
             outputs[[0, 2], :2].cpu(), lses[[0, 2], :2].cpu()
         )
         torch.testing.assert_close(
