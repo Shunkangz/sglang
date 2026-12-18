@@ -682,7 +682,8 @@ def _dcp_lse_combine_kernel(
             global_lse = tl.log(weight_sum) + lse_max
         else:
             global_lse = tl.log2(weight_sum) + lse_max
-        out_lse_offset = batch_idx * recv_lse_stride_B + head_idx * recv_lse_stride_H
+        # out_lse is a contiguous [B, H_local], whatever recv_lse's strides.
+        out_lse_offset = batch_idx * tl.num_programs(1) + head_idx
         tl.store(out_lse_ptr + out_lse_offset, global_lse)
 
 
@@ -691,8 +692,13 @@ def dcp_lse_combine_triton(
     recv_lse: torch.Tensor,
     is_lse_base_on_e: bool = True,
     return_lse: bool = False,
+    out: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Launch the Triton LSE-combine kernel.
+
+    A partial whose LSE is -inf (or NaN / +inf) gets zero weight, so an empty
+    partial with a finite output contributes nothing; rows where every partial
+    is empty come out as zeros.
 
     Args:
         recv_output: [N, B, H_local, D] partial outputs from each DCP rank.
@@ -700,14 +706,18 @@ def dcp_lse_combine_triton(
         is_lse_base_on_e: True if LSE uses base-e (FlashAttention),
                           False if base-2 (FlashInfer).
         return_lse: If True, also return the combined global LSE.
+        out: Optional [B, H_local, D] destination (any strides).
 
     Returns:
         (combined_output [B, H_local, D], combined_lse [B, H_local] or None)
     """
     N, B, H_local, D = recv_output.shape
-    out = torch.empty(
-        (B, H_local, D), device=recv_output.device, dtype=recv_output.dtype
-    )
+    if out is None:
+        out = torch.empty(
+            (B, H_local, D), device=recv_output.device, dtype=recv_output.dtype
+        )
+    else:
+        assert out.shape == (B, H_local, D), f"{out.shape=} != {(B, H_local, D)}"
     out_lse = (
         torch.empty((B, H_local), device=recv_lse.device, dtype=recv_lse.dtype)
         if return_lse

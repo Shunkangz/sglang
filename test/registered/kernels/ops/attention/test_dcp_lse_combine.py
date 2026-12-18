@@ -3,7 +3,8 @@
 Covers:
 1. Triton LSE combine kernel correctness vs CPU reference (base-e and base-2)
 2. Various DCP world sizes (N=1,2,4,8)
-3. Edge cases: single shard, dominant LSE, equal LSE
+3. Edge cases: single shard, dominant LSE, equal LSE, empty (-inf) partials,
+   strided LSE and ``out``
 4. return_lse mode
 5. dcp_a2a_lse_reduce with pre-allocated CUDA graph buffers
 """
@@ -192,6 +193,39 @@ class TestLSECombineEdgeCases(CustomTestCase):
         combined, _ = dcp_lse_combine_triton(outputs, lses, is_lse_base_on_e=False)
         self.assertTrue((combined[0] == 1).all())
         self.assertTrue((combined[1] == 0).all())
+
+    def test_empty_partial_into_strided_out(self):
+        """A -inf (empty) partial gets zero weight; LSE and out may be strided."""
+        from sglang.kernels.ops.attention.dcp_kernels import (
+            _lse_weighted_combine_cpu,
+            dcp_lse_combine_triton,
+        )
+
+        torch.manual_seed(0)
+        N, B, H_local, D = 3, 6, 4, 64
+        outputs = torch.randn(
+            N, B, H_local, D, device=self.device, dtype=torch.bfloat16
+        )
+        # FlashAttention's varlen LSE layout [H, B], read as [B, H].
+        lses = torch.randn(N, H_local, B, device=self.device).transpose(1, 2)
+        lses[1, :2] = -torch.inf
+        out = torch.full(
+            (B, H_local, 2 * D), torch.nan, device=self.device, dtype=torch.bfloat16
+        )
+
+        _, lse = dcp_lse_combine_triton(
+            outputs, lses, return_lse=True, out=out[..., :D]
+        )
+
+        expected = _lse_weighted_combine_cpu(outputs.cpu(), lses.cpu())
+        expected[:2] = _lse_weighted_combine_cpu(
+            outputs[[0, 2], :2].cpu(), lses[[0, 2], :2].cpu()
+        )
+        torch.testing.assert_close(
+            out[..., :D].float().cpu(), expected.float(), atol=1e-2, rtol=1e-2
+        )
+        self.assertTrue(out[..., D:].isnan().all())
+        torch.testing.assert_close(lse.cpu(), lses.cpu().logsumexp(0))
 
     def test_one_shard_dominant(self):
         """One shard has much larger LSE -- output should be close to that shard."""
