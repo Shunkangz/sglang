@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from sglang.srt.distributed.device_communicators.pass_q_comm import PassQCommunicator
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as backend
 from sglang.srt.layers.attention.qsa.pass_q import QSAPassQ, encode_selection
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
@@ -124,6 +125,36 @@ def test_choose_before_gather_and_clear_on_idle(monkeypatch, rows, use_q):
     impl.init_forward_metadata(SimpleNamespace(forward_mode=ForwardMode.IDLE))
     assert impl._pass_q.forward is None
     pool.end_shard_extend.assert_called_once()
+
+
+def test_direct_views_use_producer_slot_and_keep_lse_stride():
+    # CPU stand-ins for the symmetric peer allocations, including one spare slot.
+    comm = PassQCommunicator.__new__(PassQCommunicator)
+    comm.world_size, comm.rank, comm.max_home_rows = 2, 1, 7
+    comm._peer_o_recv = torch.zeros(2, 3, 7, 4, 8)
+    comm._peer_lse_recv = torch.zeros(2, 3, 4, 7)
+    out, lse = comm.direct_slot(home=0, rows=3)
+    out.fill_(1)
+    lse.fill_(2)
+    assert comm._peer_o_recv[0, 1, :3].eq(1).all()
+    assert comm._peer_o_recv.count_nonzero() == out.numel()
+    assert comm._peer_lse_recv[0, 1, :, :3].eq(2).all()
+    assert comm._peer_lse_recv.count_nonzero() == lse.numel()
+    assert lse.stride() == (7, 1)
+
+    comm.o_recv = comm._peer_o_recv[0]
+    comm.lse_recv = comm._peer_lse_recv[0]
+    comm._handle = Mock()
+
+    def merge(outputs, lses):
+        comm._handle.barrier.assert_called_once()
+        assert outputs.shape == (2, 3, 4, 8)
+        assert lses.shape == (2, 3, 4)
+        torch.testing.assert_close(lses[1], lse.T)
+        return outputs[1]
+
+    comm.merge = merge
+    torch.testing.assert_close(comm.merge_direct(3), out)
 
 
 if __name__ == "__main__":

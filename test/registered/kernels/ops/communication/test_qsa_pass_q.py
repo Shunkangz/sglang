@@ -31,7 +31,9 @@ def _check_pass_q(rank, world, init_method):
     prefixes = [0, world * page]
     capacity = (world + 1) * page
     slots = torch.arange(2 * capacity, dtype=torch.int32, device=device).view(2, -1)
-    for step, (count, stored) in enumerate(((8, True), (3, False))):
+    # Reuse the same peer slots as the batch shrinks and grows. Each LSE
+    # view retains the original capacity as its head stride.
+    for step, (count, stored) in enumerate(((8, True), (3, False), (5, True))):
         # Two requests. The cold request has only one nonempty owner.
         # The other selects one block per prefix page plus the causal extension.
         length = count * world

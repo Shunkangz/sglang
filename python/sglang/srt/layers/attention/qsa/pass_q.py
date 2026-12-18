@@ -372,6 +372,7 @@ class QSAPassQ:
         self.page_size = page_size
         self.group = group
         self.max_total_rows = max_total_rows
+        self.gather_stream = None
         self.q_comm: Optional[PassQCommunicator] = None
         self.payload_comm: Optional[PassQCommunicator] = None
         self.forward: Optional[_PassQForward] = None
@@ -461,8 +462,6 @@ class QSAPassQ:
         )
         rows = fwd.rows
         n = rows[self.rank]
-        offset = sum(rows[: self.rank])
-        total = sum(rows)
         payload = fwd.payload
         encode_selection(
             indices,
@@ -471,41 +470,51 @@ class QSAPassQ:
             compress_ratio=compress_ratio,
             token_topk=token_topk,
         )
-        q_all = self.q_comm.all_gather_rows(q, rows)
-        payload_all = (
-            self.payload_comm.all_gather_rows(
-                payload.view(torch.bfloat16).view(n, 1, -1),
-                rows,
-            )
-            .view(torch.int32)
-            .view(total, -1)
-        )
-        phys, counts = pass_q_resolve(
-            payload_all,
-            slot_table,
-            fwd.prefix_lens,
-            fwd.seq_lens,
-            fwd.new_base,
-            rank=self.rank,
-            shards=self.shards,
-            page_size=self.page_size,
-            block_topk=block_topk,
-            compress_ratio=compress_ratio,
-            token_topk=token_topk,
-            single_source=new_tokens_stored,
-        )
-        heads, head_dim = q.shape[1], q.shape[2]
-        o_send = q.new_empty((total, heads, head_dim))
-        lse_send = torch.empty((heads, total), dtype=torch.float32, device=q.device)
         if new_tokens_stored:
-            # This rank's pages of the new tokens are in its pool (owner-filtered
-            # write), so every resolved entry is a pool row.
             k_new = v_new = None
-        pass_q_sparse_attention(
-            q_all, k_pool, v_pool, k_new, v_new, phys, counts, scale, o_send, lse_send
-        )
-        o_own, lse_own = self.q_comm.local_slot(self.rank, n)
-        o_own.copy_(o_send[offset : offset + n])
-        lse_own.copy_(lse_send[:, offset : offset + n])
-        o_recv, lse_recv = self.q_comm.exchange_partials(o_send, lse_send, rows)
-        return self.q_comm.merge(o_recv, lse_recv)
+
+        def partial(query, selection, output, lse):
+            phys, counts = pass_q_resolve(
+                selection,
+                slot_table,
+                fwd.prefix_lens,
+                fwd.seq_lens,
+                fwd.new_base,
+                rank=self.rank,
+                shards=self.shards,
+                page_size=self.page_size,
+                block_topk=block_topk,
+                compress_ratio=compress_ratio,
+                token_topk=token_topk,
+                single_source=new_tokens_stored,
+            )
+            pass_q_sparse_attention(
+                query, k_pool, v_pool, k_new, v_new, phys, counts, scale, output, lse
+            )
+
+        comm = self.q_comm
+        assert 0 < n <= comm.max_home_rows and rows == [n] * self.shards
+        if self.gather_stream is None:
+            self.gather_stream = torch.cuda.Stream(device=q.device)
+        main, side = torch.cuda.current_stream(q.device), self.gather_stream
+
+        # Order the CE entry barrier after the previous merge on every rank.
+        # Until the gather joins, only the local slot is safe to write.
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            queries = comm.all_gather_rows(q, rows, transport="ce")
+            selections = (
+                self.payload_comm.all_gather_rows(
+                    payload.view(torch.bfloat16).view(n, 1, -1), rows, transport="ce"
+                )
+                .view(torch.int32)
+                .view(n * self.shards, -1)
+            )
+
+        partial(q, payload, *comm.local_slot(self.rank, n))
+        main.wait_stream(side)
+        for step in range(1, self.shards):
+            home = (self.rank + step) % self.shards
+            segment = slice(home * n, (home + 1) * n)
+            partial(queries[segment], selections[segment], *comm.direct_slot(home, n))
+        return comm.merge_direct(n)
