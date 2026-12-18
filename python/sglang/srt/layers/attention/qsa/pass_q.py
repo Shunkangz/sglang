@@ -352,6 +352,7 @@ def encode_selection(
 @dataclass
 class _PassQForward:
     rows: List[int]
+    use_kv_scratch: bool
     payload: torch.Tensor
     query_positions: torch.Tensor
     seq_lens: torch.Tensor
@@ -415,9 +416,10 @@ class QSAPassQ:
         seq_lens: torch.Tensor,
         extend_lens: torch.Tensor,
         block_topk: int,
+        use_kv_scratch: bool = False,
     ) -> None:
-        """Per-forward tables, built on the device without a host sync."""
-        n = rows[self.rank]
+        """Build row metadata once. Gathered KV uses a single local row group."""
+        n = rows[0] if use_kv_scratch else rows[self.rank]
         device = seq_lens.device
         payload = torch.empty(
             (n, block_topk + _PAYLOAD_EXTRA), dtype=torch.int32, device=device
@@ -428,6 +430,7 @@ class QSAPassQ:
         seq_lens = seq_lens.to(torch.int32)
         self.forward = _PassQForward(
             rows=list(rows),
+            use_kv_scratch=use_kv_scratch,
             payload=payload,
             query_positions=query_positions[:n],
             seq_lens=seq_lens,
@@ -454,14 +457,10 @@ class QSAPassQ:
         token_topk: int,
         new_tokens_stored: bool = True,
     ) -> torch.Tensor:
-        """Attention output of this rank's ``q [rows[rank], H, D]`` rows."""
+        """Attend this rank's real queries over local stripes or gathered KV."""
         fwd = self.forward
         assert fwd is not None
-        self._ensure_comms(
-            num_heads=q.shape[1], head_dim=q.shape[2], block_topk=block_topk
-        )
-        rows = fwd.rows
-        n = rows[self.rank]
+        n = q.shape[0]
         payload = fwd.payload
         encode_selection(
             indices,
@@ -480,8 +479,9 @@ class QSAPassQ:
                 fwd.prefix_lens,
                 fwd.seq_lens,
                 fwd.new_base,
-                rank=self.rank,
-                shards=self.shards,
+                # Scratch addresses already index a complete local KV view.
+                rank=0 if fwd.use_kv_scratch else self.rank,
+                shards=1 if fwd.use_kv_scratch else self.shards,
                 page_size=self.page_size,
                 block_topk=block_topk,
                 compress_ratio=compress_ratio,
@@ -492,6 +492,17 @@ class QSAPassQ:
                 query, k_pool, v_pool, k_new, v_new, phys, counts, scale, output, lse
             )
 
+        if fwd.use_kv_scratch:
+            # Read the pipelined gather in place, with no symmetric allocation.
+            output = torch.empty_like(q)
+            lse = torch.empty((q.shape[1], n), device=q.device, dtype=torch.float32)
+            partial(q, payload, output, lse)
+            return output
+
+        self._ensure_comms(
+            num_heads=q.shape[1], head_dim=q.shape[2], block_topk=block_topk
+        )
+        rows = fwd.rows
         comm = self.q_comm
         assert 0 < n <= comm.max_home_rows and rows == [n] * self.shards
         if self.gather_stream is None:

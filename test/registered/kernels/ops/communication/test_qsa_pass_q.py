@@ -83,32 +83,47 @@ def _check_pass_q(rank, world, init_method):
         def ints(values):
             return torch.tensor(values, device=device, dtype=torch.int32)
 
-        ctx.begin_forward(
-            rows=[n] * world,
-            query_positions=ints(positions),
-            request_rows=ints(requests),
-            seq_lens=ints([p + length for p in prefixes]),
-            extend_lens=ints([length, length]),
-            block_topk=blocks,
-        )
-        actual = ctx.attend(
-            q,
-            ints(selected),
-            pool[0],
-            pool[1],
-            new[0],
-            new[1],
-            slots,
-            scale=dim**-0.5,
-            block_topk=blocks,
-            compress_ratio=ratio,
-            token_topk=ratio * blocks,
-            new_tokens_stored=stored,
-        ).float()
-        ctx.end_forward()
-        ref = torch.stack(expected)
-        error = (actual - ref).norm() / ref.norm()
-        assert torch.isfinite(actual).all() and error < 0.012, (step, rank, error)
+        # Mimic the gather's remapping into scratch. Poison the unwritten
+        # chunk for the two-source path so only k_new/v_new can supply it.
+        scratch = full.roll(page, dims=1)
+        translated = (slots + page) % (2 * capacity)
+        if not stored:
+            for i, p in enumerate(prefixes):
+                scratch[:, translated[i, p : p + length].long()] = float("nan")
+        for use_kv_scratch in (True, False):
+            source, table = (scratch, translated) if use_kv_scratch else (pool, slots)
+            ctx.begin_forward(
+                rows=[n] if use_kv_scratch else [n] * world,
+                use_kv_scratch=use_kv_scratch,
+                query_positions=ints(positions),
+                request_rows=ints(requests),
+                seq_lens=ints([p + length for p in prefixes]),
+                extend_lens=ints([length, length]),
+                block_topk=blocks,
+            )
+            actual = ctx.attend(
+                q,
+                ints(selected),
+                source[0],
+                source[1],
+                new[0],
+                new[1],
+                table,
+                scale=dim**-0.5,
+                block_topk=blocks,
+                compress_ratio=ratio,
+                token_topk=ratio * blocks,
+                new_tokens_stored=stored,
+            ).float()
+            ctx.end_forward()
+            ref = torch.stack(expected)
+            error = (actual - ref).norm() / ref.norm()
+            assert torch.isfinite(actual).all() and error < 0.012, (
+                step,
+                rank,
+                use_kv_scratch,
+                error,
+            )
     dist.barrier()
     dist.destroy_process_group()
 

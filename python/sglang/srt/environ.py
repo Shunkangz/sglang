@@ -657,9 +657,12 @@ class Envs:
     # CUDA multicast mapping (MulticastAllGather). Without multicast the
     # gather stays an NCCL allgather.
     SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER = EnvBool(True)
-    # Sharded QSA zigzag prefill on one NVLink node. "q" exchanges queries
-    # for balanced cached batches. "off" keeps the existing KV gather.
+    # Sharded QSA zigzag prefill on one NVLink node. "off" preserves the
+    # existing backend. "auto" compares the stripe-padded prefix span with
+    # the new query count. "kv" forces the gather and "q" prefers Pass-Q
+    # when the communicator can safely handle the batch.
     SGLANG_QSA_KV_SHARD_DISPATCH = EnvStr("off")
+    SGLANG_QSA_PASS_Q_MIN_RATIO = EnvInt(128)
     # Combined query rows across ranks in the symmetric buffers.
     SGLANG_QSA_PASS_Q_MAX_ROWS = EnvInt(72 * 1024)
 

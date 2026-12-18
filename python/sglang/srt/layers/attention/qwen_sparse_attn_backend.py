@@ -311,6 +311,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             config = getattr(model_config, "hf_config", None)
         self.qsa_profile = parse_qsa_profile(config)
         self._pass_q = None
+        self._dispatch = None
         if self._kv_shard_pool is not None:
             self._init_pass_q(model_config)
         self.max_context_len = int(getattr(model_config, "context_len", 0))
@@ -868,11 +869,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         mode = envs.SGLANG_QSA_KV_SHARD_DISPATCH.get()
         if mode == "off":
             return
-        if mode != "q":
-            raise ValueError("SGLANG_QSA_KV_SHARD_DISPATCH must be off or q")
 
         from sglang.srt.distributed.parallel_state import in_the_same_node_as
         from sglang.srt.layers.attention.qsa.pass_q import QSAPassQ
+        from sglang.srt.layers.attention.qsa.shard_dispatch import ShardDispatch
         from sglang.srt.utils import is_cuda
 
         pool = self._kv_shard_pool
@@ -882,30 +882,42 @@ class QwenSparseAttnBackend(AttentionBackend):
             raise ValueError("QSA Pass-Q requires BF16 queries and KV")
         if not all(in_the_same_node_as(pool.shard_group.cpu_group, source_rank=0)):
             raise ValueError("QSA Pass-Q requires a single-node shard group")
+        self._dispatch = ShardDispatch(
+            mode=mode,
+            min_ratio=envs.SGLANG_QSA_PASS_Q_MIN_RATIO.get(),
+            max_rows=envs.SGLANG_QSA_PASS_Q_MAX_ROWS.get(),
+            shards=pool.shard_size,
+            page_size=pool.shard_spec.page_size,
+            max_prefix_tokens=pool.shard_spec.max_prefix_tokens,
+            chunk_tokens=pool.shard_spec.chunk_tokens,
+        )
         self._pass_q = QSAPassQ(
             rank=pool.shard_rank,
             shards=pool.shard_size,
             page_size=pool.shard_spec.page_size,
             group=pool.shard_group.device_group,
-            max_total_rows=envs.SGLANG_QSA_PASS_Q_MAX_ROWS.get(),
+            max_total_rows=self._dispatch.max_rows,
         )
 
-    def _use_pass_q(self, forward_batch) -> bool:
+        logger.info("QSA shard dispatch enabled: %s", self._dispatch)
+
+    def _shard_route(self, forward_batch) -> Optional[str]:
+        """Use the default backend outside cached CP extends."""
         meta = getattr(forward_batch, "attn_cp_metadata", None)
         if meta is None or not is_cp_active(forward_batch):
-            return False
+            return None
         prefixes = forward_batch.extend_prefix_lens_cpu
         if prefixes is None or not any(prefixes[: meta.bs]):
-            return False
-        rows = meta.per_rank_logical_token or meta.per_rank_actual_token
-        total = sum(forward_batch.extend_seq_lens_cpu[: meta.bs])
-        return (
-            0 < total <= self._pass_q.max_total_rows
-            and len(rows) == self._pass_q.shards
-            and all(n * self._pass_q.shards == total for n in rows)
+            return None
+        return self._dispatch.choose(
+            prefixes[: meta.bs],
+            forward_batch.extend_seq_lens_cpu[: meta.bs],
+            meta.per_rank_logical_token or meta.per_rank_actual_token or [],
         )
 
-    def _begin_pass_q_forward(self, forward_batch, metadata) -> None:
+    def _begin_pass_q_forward(
+        self, forward_batch, metadata, *, use_kv_scratch: bool
+    ) -> None:
         """Match the indexer's zigzag order, excluding CP padding."""
         meta = forward_batch.attn_cp_metadata
         token_to_batch_idx = metadata.token_to_batch_idx
@@ -913,9 +925,11 @@ class QwenSparseAttnBackend(AttentionBackend):
         positions = (positions[0] if positions.ndim == 2 else positions).flatten()
         num_local = int(meta.total_q_prev_tokens + meta.total_q_next_tokens)
         rows = meta.per_rank_logical_token or meta.per_rank_actual_token
-        assert rows[self._pass_q.rank] == num_local
+        if not use_kv_scratch:
+            assert rows[self._pass_q.rank] == num_local
         self._pass_q.begin_forward(
-            rows=rows,
+            rows=[num_local] if use_kv_scratch else rows,
+            use_kv_scratch=use_kv_scratch,
             query_positions=cp_shard_position_ids(
                 positions[: token_to_batch_idx.numel()], forward_batch
             )[:num_local],
@@ -934,11 +948,12 @@ class QwenSparseAttnBackend(AttentionBackend):
             torch.cuda.current_stream().wait_stream(get_stream("qsa_cp_kv"))
             self._cp_kv_pending = None
         # Decide on mirrored CPU metadata before the first prefix collective.
+        route = None
         if self._pass_q is not None:
             self._pass_q.end_forward()
-        use_pass_q = self._pass_q is not None and self._use_pass_q(forward_batch)
+            route = self._shard_route(forward_batch)
         sharded_extend = False
-        if use_pass_q:
+        if route == "q":
             self._kv_shard_pool.begin_local_shard_extend()
         elif self._kv_shard_pool is not None:
             sharded_extend = prepare_kv_shard_forward(
@@ -950,14 +965,16 @@ class QwenSparseAttnBackend(AttentionBackend):
             self.forward_metadata = None
             return
         metadata = self._metadata_from_forward_batch(forward_batch)
-        if use_pass_q:
-            self._begin_pass_q_forward(forward_batch, metadata)
-        elif sharded_extend:
+        if sharded_extend:
             metadata = msgspec.structs.replace(
                 metadata,
                 kv_shard_slot_table=self._kv_shard_pool.translate_loc_to_scratch(
                     metadata.token_slot_table
                 ).to(torch.int32),
+            )
+        if route is not None:
+            self._begin_pass_q_forward(
+                forward_batch, metadata, use_kv_scratch=route == "kv"
             )
         self.forward_metadata = metadata
 
@@ -1855,7 +1872,11 @@ class QwenSparseAttnBackend(AttentionBackend):
                 cache.value(),
                 k_full,
                 v_full,
-                metadata.token_slot_table,
+                (
+                    metadata.kv_shard_slot_table
+                    if self._pass_q.forward.use_kv_scratch
+                    else metadata.token_slot_table
+                ),
                 scale=layer.scaling,
                 block_topk=self.qsa_profile.block_topk,
                 compress_ratio=self.compress_ratio,

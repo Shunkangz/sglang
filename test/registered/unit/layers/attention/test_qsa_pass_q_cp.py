@@ -10,6 +10,7 @@ import torch
 from sglang.srt.distributed.device_communicators.pass_q_comm import PassQCommunicator
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as backend
 from sglang.srt.layers.attention.qsa.pass_q import QSAPassQ, encode_selection
+from sglang.srt.layers.attention.qsa.shard_dispatch import ShardDispatch
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -82,6 +83,15 @@ def test_choose_before_gather_and_clear_on_idle(monkeypatch, rows, use_q):
     impl._pass_q = QSAPassQ(
         rank=0, shards=2, page_size=64, group=None, max_total_rows=4
     )
+    impl._dispatch = ShardDispatch(
+        mode="auto",
+        min_ratio=32,
+        max_rows=4,
+        shards=2,
+        page_size=64,
+        max_prefix_tokens=128,
+        chunk_tokens=64,
+    )
     meta = SimpleNamespace(
         bs=1,
         per_rank_logical_token=rows,
@@ -121,7 +131,17 @@ def test_choose_before_gather_and_clear_on_idle(monkeypatch, rows, use_q):
         pool.begin_shard_extend.assert_called_once()
         pool.translate_loc_to_scratch.assert_called_once()
         pool.begin_local_shard_extend.assert_not_called()
-        assert impl._pass_q.forward is None
+        assert impl._pass_q.forward.use_kv_scratch
+        torch.testing.assert_close(
+            impl.forward_metadata.kv_shard_slot_table,
+            metadata.token_slot_table.int() + 10,
+        )
+    assert impl._pass_q.forward.use_kv_scratch == (not use_q)
+    # A cold batch must clear the preceding route even without an idle gap.
+    batch.extend_prefix_lens_cpu = [0]
+    impl.init_forward_metadata(batch)
+    assert impl._pass_q.forward is None
+    assert pool.begin_shard_extend.call_count == (1 if use_q else 2)
     impl.init_forward_metadata(SimpleNamespace(forward_mode=ForwardMode.IDLE))
     assert impl._pass_q.forward is None
     pool.end_shard_extend.assert_called_once()
