@@ -16,6 +16,7 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -48,6 +49,8 @@ from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_ver
 from sglang.srt.layers.cp.utils import (
     ContextParallelStrategyKind,
     cp_materialize_global_token_order,
+    cp_shard_hidden_states,
+    cp_shard_position_ids,
     get_cp_strategy,
     is_cp_active,
 )
@@ -297,8 +300,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             self.token_to_kv_pool
         )
         # Logical-page KV sharding: the pool keeps only this rank's pages, so
-        # an extend reads the prefix from the shard scratch, which is planned
-        # from host lengths.
+        # the default path plans its prefix gather from host lengths.
         self._kv_shard_pool = get_kv_shard_pool(self.token_to_kv_pool)
         if self._kv_shard_pool is not None:
             self.needs_cpu_seq_lens = True
@@ -308,6 +310,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         if config is None:
             config = getattr(model_config, "hf_config", None)
         self.qsa_profile = parse_qsa_profile(config)
+        self._pass_q = None
+        if self._kv_shard_pool is not None:
+            self._init_pass_q(model_config)
         self.max_context_len = int(getattr(model_config, "context_len", 0))
         self.compress_ratio = (
             self.qsa_profile.compress_ratio
@@ -859,22 +864,95 @@ class QwenSparseAttnBackend(AttentionBackend):
             row_req_pool_indices=row_req_pool_indices,
         )
 
+    def _init_pass_q(self, model_config) -> None:
+        mode = envs.SGLANG_QSA_KV_SHARD_DISPATCH.get()
+        if mode == "off":
+            return
+        if mode != "q":
+            raise ValueError("SGLANG_QSA_KV_SHARD_DISPATCH must be off or q")
+
+        from sglang.srt.distributed.parallel_state import in_the_same_node_as
+        from sglang.srt.layers.attention.qsa.pass_q import QSAPassQ
+        from sglang.srt.utils import is_cuda
+
+        pool = self._kv_shard_pool
+        if self.qsa_profile is None or not is_cuda():
+            raise ValueError("QSA Pass-Q requires a compressed QSA profile on CUDA")
+        if model_config.dtype != torch.bfloat16 or pool.dtype != torch.bfloat16:
+            raise ValueError("QSA Pass-Q requires BF16 queries and KV")
+        if not all(in_the_same_node_as(pool.shard_group.cpu_group, source_rank=0)):
+            raise ValueError("QSA Pass-Q requires a single-node shard group")
+        self._pass_q = QSAPassQ(
+            rank=pool.shard_rank,
+            shards=pool.shard_size,
+            page_size=pool.shard_spec.page_size,
+            group=pool.shard_group.device_group,
+            max_total_rows=envs.SGLANG_QSA_PASS_Q_MAX_ROWS.get(),
+        )
+
+    def _use_pass_q(self, forward_batch) -> bool:
+        meta = getattr(forward_batch, "attn_cp_metadata", None)
+        if meta is None or not is_cp_active(forward_batch):
+            return False
+        prefixes = forward_batch.extend_prefix_lens_cpu
+        if prefixes is None or not any(prefixes[: meta.bs]):
+            return False
+        rows = meta.per_rank_logical_token or meta.per_rank_actual_token
+        total = sum(forward_batch.extend_seq_lens_cpu[: meta.bs])
+        return (
+            0 < total <= self._pass_q.max_total_rows
+            and len(rows) == self._pass_q.shards
+            and all(n * self._pass_q.shards == total for n in rows)
+        )
+
+    def _begin_pass_q_forward(self, forward_batch, metadata) -> None:
+        """Match the indexer's zigzag order, excluding CP padding."""
+        meta = forward_batch.attn_cp_metadata
+        token_to_batch_idx = metadata.token_to_batch_idx
+        positions = forward_batch.positions
+        positions = (positions[0] if positions.ndim == 2 else positions).flatten()
+        num_local = int(meta.total_q_prev_tokens + meta.total_q_next_tokens)
+        rows = meta.per_rank_logical_token or meta.per_rank_actual_token
+        assert rows[self._pass_q.rank] == num_local
+        self._pass_q.begin_forward(
+            rows=rows,
+            query_positions=cp_shard_position_ids(
+                positions[: token_to_batch_idx.numel()], forward_batch
+            )[:num_local],
+            request_rows=cp_shard_hidden_states(token_to_batch_idx, forward_batch)[
+                :num_local
+            ],
+            seq_lens=metadata.sequence_lengths[: meta.bs],
+            extend_lens=forward_batch.extend_seq_lens[: meta.bs],
+            block_topk=self.qsa_profile.block_topk,
+        )
+
     def init_forward_metadata(self, forward_batch):
         if self._cp_kv_pending is not None:
             # Left by a forward that failed before its attention: join it
             # before this stream issues further collectives on the CP group.
             torch.cuda.current_stream().wait_stream(get_stream("qsa_cp_kv"))
             self._cp_kv_pending = None
-        sharded_extend = self._kv_shard_pool is not None and prepare_kv_shard_forward(
-            pool=self._kv_shard_pool,
-            req_to_token=self.req_to_token,
-            forward_batch=forward_batch,
-        )
+        # Decide on mirrored CPU metadata before the first prefix collective.
+        if self._pass_q is not None:
+            self._pass_q.end_forward()
+        use_pass_q = self._pass_q is not None and self._use_pass_q(forward_batch)
+        sharded_extend = False
+        if use_pass_q:
+            self._kv_shard_pool.begin_local_shard_extend()
+        elif self._kv_shard_pool is not None:
+            sharded_extend = prepare_kv_shard_forward(
+                pool=self._kv_shard_pool,
+                req_to_token=self.req_to_token,
+                forward_batch=forward_batch,
+            )
         if forward_batch.forward_mode.is_idle():
             self.forward_metadata = None
             return
         metadata = self._metadata_from_forward_batch(forward_batch)
-        if sharded_extend:
+        if use_pass_q:
+            self._begin_pass_q_forward(forward_batch, metadata)
+        elif sharded_extend:
             metadata = msgspec.structs.replace(
                 metadata,
                 kv_shard_slot_table=self._kv_shard_pool.translate_loc_to_scratch(
@@ -1732,9 +1810,10 @@ class QwenSparseAttnBackend(AttentionBackend):
     ) -> torch.Tensor:
         """Prefill CP: this rank holds the query rows of its two zigzag blocks
         (all heads) and the K/V of the same rows. All-gather new K/V into global
-        token order (also written to the KV pool so decode sees every token),
-        prepend each request's cached prefix from the replicated local KV pool
-        (or the KV-shard scratch), then run the chunk-prefill sparse kernel
+        token order (also written to the KV pool so decode sees every token).
+        With Pass-Q, attend on the owners of the selected pages and merge
+        at home. Otherwise, prepend each cached prefix from the local pool
+        or KV-shard scratch, then run the chunk-prefill sparse kernel
         with one entry per zigzag block: q rows are contiguous per block,
         ``kv_lens`` is the block's absolute end position (bottom-right causal),
         ``cu_k`` is the request's base row in the packed full K/V, and
@@ -1767,6 +1846,25 @@ class QwenSparseAttnBackend(AttentionBackend):
         num_local_rows = int(meta.total_q_prev_tokens + meta.total_q_next_tokens)
         q = q[:num_local_rows].contiguous()
         indices = topk_indices[:num_local_rows].to(torch.int32).contiguous()
+        if self._pass_q is not None and self._pass_q.forward is not None:
+            cache = self.token_to_kv_pool.layer_router.read(layer.layer_id)
+            output = self._pass_q.attend(
+                q,
+                indices,
+                cache.key(),
+                cache.value(),
+                k_full,
+                v_full,
+                metadata.token_slot_table,
+                scale=layer.scaling,
+                block_topk=self.qsa_profile.block_topk,
+                compress_ratio=self.compress_ratio,
+                token_topk=self.qsa_profile.budget,
+                new_tokens_stored=save_kv_cache,
+            )
+            if pending is not None:
+                get_stream("qsa_cp_kv").wait_stream(torch.cuda.current_stream())
+            return self._pad_extend_output(output, num_output_rows)
         seq_lens = [int(x) for x in forward_batch.seq_lens_cpu[: meta.bs]]
         extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu[: meta.bs]]
         prefix_lens = [seq - extend for seq, extend in zip(seq_lens, extend_lens)]
@@ -1851,7 +1949,7 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     @staticmethod
     def _pad_extend_output(output: torch.Tensor, num_rows: int) -> torch.Tensor:
-        output = output.reshape(output.shape[0], -1)
+        output = output.flatten(1)
         if output.shape[0] == num_rows:
             return output
         if output.shape[0] > num_rows:

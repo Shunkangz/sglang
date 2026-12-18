@@ -18,10 +18,9 @@ Per-layer pool tensors keep the stock shape and size — identical rows on every
 rank; only the written rows differ: each rank persists the rows it owns under
 the pure placement bijection (``mem_cache/page_interleave.py``).
 
-Central consequence for the forward pass: during a sharded prefill, extend
-attention never reads the KV pool — a rank's pool holds only its stripe of
-the prefix *and* of the current chunk. Attention reads a per-layer assembled
-scratch slot laid out ``[prefix region | chunk region | trash page]``:
+A rank's pool holds only its stripe of the prefix and of the current
+chunk. Pass-Q reads this stripe locally. By default, attention reads a
+per-layer scratch slot laid out ``[prefix region | chunk region | trash page]``:
 
 - The prefix is allgathered from the shard group into the slot one layer
   ahead, off the compute stream. Under rotated owner-classed allocation the
@@ -513,6 +512,18 @@ class PageInterleaveKVPoolMixin:
         else:
             self._send_pages = None
             self._send_rows = None
+
+    def begin_local_shard_extend(self) -> None:
+        """Read local stripes without planning a gather or staging the chunk.
+
+        Advance the epoch even on consecutive local reads. The allocator can
+        reuse an out_cache_loc pointer for a different set of owned rows.
+        """
+        self._epoch += 1
+        self._shard_extend_active = False
+        self._block_pages = 0
+        self._translate_cache.clear()
+        self._send_pages = self._send_rows = None
 
     def end_shard_extend(self) -> None:
         """Mark no sharded extend in flight (non-extend forward modes)."""

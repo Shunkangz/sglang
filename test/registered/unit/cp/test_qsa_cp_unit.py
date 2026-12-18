@@ -396,6 +396,7 @@ def test_qsa_cp_cached_prefix_matches_full_context_attention(
             kv_shard_slot_table=req_to_token[req_indices] if sharded else None,
             sequence_lengths=torch.tensor(seq_lens, dtype=torch.int32),
         ),
+        _pass_q=None,
         _cp_kv_pending=None,
     )
     # No req_pool_indices: reading them on the host would sync every layer.
@@ -547,6 +548,7 @@ def test_qsa_cp_forward_metadata_joins_leftover_prefetch(monkeypatch, sharded):
     monkeypatch.setattr(qwen_sparse_attn_backend, "get_stream", lambda name: side)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: main)
     backend = SimpleNamespace(
+        _pass_q=None,
         _cp_kv_pending=(0, None, None),
         _kv_shard_pool=shard_pool if sharded else None,
         req_to_token=None,

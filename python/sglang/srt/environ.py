@@ -657,6 +657,11 @@ class Envs:
     # CUDA multicast mapping (MulticastAllGather). Without multicast the
     # gather stays an NCCL allgather.
     SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER = EnvBool(True)
+    # Sharded QSA zigzag prefill on one NVLink node. "q" exchanges queries
+    # for balanced cached batches. "off" keeps the existing KV gather.
+    SGLANG_QSA_KV_SHARD_DISPATCH = EnvStr("off")
+    # Combined query rows across ranks in the symmetric buffers.
+    SGLANG_QSA_PASS_Q_MAX_ROWS = EnvInt(72 * 1024)
 
     # Attention (aiter, ROCm): route NEXTN spec draft_extend (EAGLE-v2 KV
     # catch-up) through aiter unified_attention (GQA-packed + split-KV) instead
