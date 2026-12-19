@@ -18,35 +18,83 @@ The Live Code Update implementation is split into a strictly linear PR stack (me
 
 Linear dependency chain: `main -> #56515 -> #57166 -> #57167 -> #57168 -> #57169 -> #57880 -> #57885`.
 
-## Design Summary (v3 Hardened Architecture)
+## Scoped recording and planning
 
-1. **Always-On Monitoring (`Mode A`) + Triton Runtime Provenance + Permanent `disarm()` Gap Latch**:
-   - Python 3.12 `sys.monitoring` (`PY_START | PY_UNWIND`) is armed across `HTTP`, `Detokenizer`, all `TP Ranks`, and `WeightCacheDaemon` from process start, alongside an idempotent lazy `JITFunction.run` hook recording live Triton kernel launches and reachable cross-file `@triton.jit` device helpers into `StageRecord.functions` / `loaded_kernels`.
-   - After `/health` 200, a 4-step bounded warmup plus `/flush_cache` seals startup coverage (`recorder.finish_warmup()`) while keeping monitoring armed so every developer test automatically records new paths for subsequent iterations.
-   - Calling `recorder.disarm()` restores `0.0%` benchmark overhead and **permanently latches `StageRecord.monitoring_gap = True`** on that process: any subsequent `/live_update` automatically falls back to conservative restart (`WARM_RESTART` for Rank/Detokenizer, `FULL_RESTART` for HTTP, `WEIGHT` + `reload_weights=True` for WeightCacheDaemon) until the process is replaced.
-2. **Observed-Only Live Swap + Live Object Validation + Fail-Fast Daemon Refresh**:
-   - In-process `swap.apply()` runs **only on rank processes** and **only** for compatible edits with recorded rank observations (`obs != {}`), after live pre-mutation validation of actual `fn.__defaults__`, `fn.__kwdefaults__` (rejecting mutable containers while allowing `Enum`, `torch.dtype`, `type`, `object()` sentinels), and `fn.__closure__` cells.
-   - `WarmRestartCoordinator` validates daemon refresh requirements **before stopping the watchdog or killing workers**, failing fast if `reload_weights=True` (or a weight digest mismatch) lacks `refresh_weight_daemon_fn`.
-   - Unobserved cold worker functions (`obs == {}`), structural changes, container-cache writers, and newly added `.py` files conservatively escalate to `WARM_RESTART` (HTTP stays up, workers respawn and zero-copy reuse `WeightCacheDaemon` when `reload_weights=False`).
-   - Source files registered via `recorder.record_code_as_data(path)` invalidate on **raw-byte changes before the AST no-op shortcut**.
-   - True HTTP/parent edits escalate to `FULL_RESTART`; weight/quantization/LoRA/RoPE producer changes set `reload_weights=True` independently of restart level.
+This branch implements the detection and planning layer of #57166. The manager,
+swap engine and server launch wiring belong to the later PRs in the stack.
+When rebasing those PRs, use `SourceTree` for all candidates, remove the
+`_PlanView` import and drop the `_TreeIndex` prewarm in the HTTP host.
 
-## Explicit Boundaries & Usage Rules
+### Marking a resource builder
 
-The following remaining dynamic Python / CUDA edge cases are handled by explicit developer rules rather than speculative static heuristics:
+Use Python 3.12 or later for recording. Call `recorder.arm(out_dir)` before
+importing engine modules, bind each process with `bind_process(role, rank)`
+and call `finish_warmup()` after startup. Arming alone installs no Python
+event callbacks. A synchronous builder opens a scope on each invocation.
 
-1. **Supported Configurations**: Single-node TP (`dp_size == 1`), Python 3.12+, development/debugging only, with canonical `typing.TYPE_CHECKING` kept `False` at runtime. Unsupported modes (e.g., speculative decoding) are rejected at launch validation.
-2. **Cross-Module Plain-Dict / Closure Caches**:
-   - `@functools.lru_cache` / `@functools.cache` wrappers in loaded `sglang.*` modules are cleared automatically on swap/rebuild (`stages.clear_sglang_lru_caches()`).
-   - Functions that mutate same-file module-level mutable containers (`dict`/`defaultdict`/`set`/`list`) or `self.*cache*` attributes are conservatively escalated to `WARM_RESTART` by `differ.py`.
-   - If a function's return value is stored **cross-module** in an unregistered plain `dict`, global, or closure, register a callback via `ResetRegistry.register_reset()` or trigger a manual worker restart:
-     `POST /live_update {"phase": "restart", "target_digest": "<active_digest>"}` (or pass `"files": {...}`).
-3. **Uninstrumented Source-as-Data Readers**:
-   - Explicit source consumers should call `recorder.record_code_as_data(path)` (raw-byte changes then automatically force restart).
-   - If an edit changes code read by an uninstrumented `inspect.getsource()` or `Path.read_bytes()` consumer, trigger `phase="restart"`.
-4. **Custom Precomputed Buffers Outside `Stage.WEIGHTS`**:
-   - If you edit a custom tensor-computation formula outside `Stage.WEIGHTS` and outside weight/quant/LoRA/config directories, force a fresh weight generation via:
-     `POST /live_update {"phase": "restart", "target_digest": "<active_digest>", "force_reload_weights": true}`.
-5. **Newly Added `.py` Files**:
-   - Adding a new worker `.py` file always triggers at least `WARM_RESTART` on the first commit (or `FULL_RESTART` for HTTP packages; `reload_weights=True` for weight/model-registry paths) so `pkgutil` / dynamic registries discover it cleanly.
-   - Once the fresh worker executes the new functions during your test request, subsequent body edits qualify for in-process `RUNTIME` / `MODEL_FORWARD` live updates automatically.
+```python
+from sglang.srt.live_update.recorder import Stage, record_stage
+
+@record_stage(Stage.BACKENDS)
+def init_all_attention_backends(self):
+    self.tp_worker.init_attention_backends()
+```
+
+Add the same path, qualified name and stage to `STAGE_MARKERS` for the CI
+check. Use `with recorder.capture_scope(Stage.GRAPHS):` for an inline rebuild.
+Decorators keep the original name and signature. Leave serving loops and
+ordinary forward calls undecorated.
+
+The first active scope installs Python start/resume callbacks and a Triton
+launch hook. The last scope releases them, even on failure. Each process
+accumulates the stages that used each function, including nested builders
+and later graph captures. A helper used by both graph capture and weight
+loading requires a weight reload. Failure, explicit disarm or incomplete
+coverage prevents the fast path. The planner checks the expected process
+roster and combines all ranks and the weight daemon.
+
+Monitoring is process-wide during builds. Untagged worker threads are
+conservatively charged to all concurrent scopes. Builders must join their
+work before returning. Deferred builds need their own scope. Overlapping
+startup weight loading and graph capture should remain disabled. Register
+files consumed as raw data with `record_code_as_data(path)`. Cross-module
+caches and state created outside these boundaries need an explicit reset or
+a restart with fresh weights.
+
+### Choosing an update
+
+- `LIVE_ENTRIES` lists reviewed rank-only scheduling and forward methods.
+  These can qualify when their module is loaded even if warmup never
+  called them. An actual HTTP consumer or a weight observation takes priority.
+- Unknown functions without evidence require a restart. A graph helper
+  with no explicit serving contract also requires scheduler loop reentry.
+  Backend rebuild precedes graph recapture. The caller must enable the
+  relevant runtime and backend capabilities.
+- Only existing synchronous Python bodies are candidates for swapping.
+  Changing signatures, imports, definitions or class layout requires a
+  restart and fresh weights. Native changes require a full restart.
+- Preview and commit share one filesystem staging path. The active source
+  digest guards the base and the candidate verifies hardlinked files before
+  planning. Discard temporary trees after use.
+
+### Discovering local edits
+
+From an SGLang checkout with access to the isolated active package, run
+
+```bash
+PYTHONPATH=python python -m sglang.srt.live_update.git_changes /path/to/active/sglang
+```
+
+The CLI prints the active digest and changed/deleted paths. The Python API
+`discover_changes(active, checkout)` returns that digest and a mapping of
+relative paths to bytes or `None` for deletions. Git lists tracked and
+untracked files, including ignored files covered by the engine copy rules.
+Comparison uses the actual working bytes and active package, so it covers
+dirty startup and reversions after a successful update. Discovery is
+read-only and requires no Git repository in the server process.
+
+### CPU verification
+
+```bash
+PYTHONPATH=python pytest -q test/registered/unit/live_update
+```

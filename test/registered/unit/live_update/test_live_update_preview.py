@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""A planning preview must give the same answers as a real staging directory."""
+"""A planning preview must match the patched files and leave the live tree intact."""
 
 import os
 from pathlib import Path
 
 import pytest
 
-from sglang.srt.live_update.plan import _get_tree_index
 from sglang.srt.live_update.source_tree import (
     InvalidSourcePathError,
     SourceTree,
@@ -21,8 +20,8 @@ def _digests(tree):
     return tree.digest(), tree.weight_digest(), tree.forward_digest()
 
 
-def test_preview_is_equivalent_to_staging_and_candidate_local(tmp_path):
-    tree = SourceTree(str(tmp_path))
+def test_preview_matches_fresh_tree_and_is_candidate_local(tmp_path):
+    tree = SourceTree(str(tmp_path / "live"))
     tree.write_bytes(
         {
             "a.py": b"def first(): return 1\n",
@@ -35,6 +34,7 @@ def test_preview_is_equivalent_to_staging_and_candidate_local(tmp_path):
         }
     )
     base = _digests(tree)
+    original = tree.read_all_bytes()
     for module, name in (("a", "first"), ("b", "other"), ("a", "first")):
         patch = {
             "call.py": f"from sglang.{module} import {name}\n".encode(),
@@ -42,67 +42,63 @@ def test_preview_is_equivalent_to_staging_and_candidate_local(tmp_path):
             "kernels/outer.cuh": f'#include "{module}.h"\n'.encode(),
             "kernels/blob.co": b"",
         }
-        view = tree.stage_for_plan(patch, base_digest=base[0])
-        index = _get_tree_index(view)
-        disk = tree.stage_bytes(patch, base_digest=base[0])
+        disk = SourceTree(str(tmp_path / "reference"))
+        disk.write_bytes(original | patch)
+        stage = tree.stage_for_plan(patch, base_digest=base[0])
         try:
-            assert _digests(view) == _digests(disk)
-            assert view.weight_digest() != base[1]
-            assert view.forward_digest() != base[2]
-            assert index.any_importers[module] == {"call.py"}
-            assert index.native_header_importers[module + ".h"] == {"kernels/run.py"}
-            fresh = _get_tree_index(disk)
-            for key in (
-                "module_importers",
-                "explicit_symbol_importers",
-                "native_header_importers",
-                "native_include_edges",
-                "file_called_attrs",
-                "reexports",
-                "loader_files",
-            ):
-                assert getattr(index, key) == getattr(fresh, key)
+            assert stage.read_all_bytes() == original | patch
+            assert tree.read_all_bytes() == original
+            assert _digests(stage) == _digests(disk)
+            assert stage.weight_digest() != base[1]
+            assert stage.forward_digest() != base[2]
+            stage.verify_staged()
         finally:
-            disk.discard_staged()
-            view.discard_staged()
+            stage.discard_staged()
+        assert not Path(stage.root).exists()
         assert _digests(tree) == base
-        assert not (tree._file_index_cache.keys() & patch.keys())
 
 
-def test_preview_reuses_only_verified_files(tmp_path, monkeypatch):
+def test_preview_reuses_only_verified_files(tmp_path):
     tree = SourceTree(str(tmp_path))
     tree.write({"unchanged.py": "x = 1", "a.py": "x = 2"})
     base = tree.digest()
+    for v in (3, 4):
+        stage = tree.stage_for_plan({"a.py": f"x = {v}".encode()}, base_digest=base)
+        try:
+            stage.verify_staged()
+            assert stage.read("unchanged.py") == "x = 1"
+            assert tree.read("a.py") == "x = 2"
+        finally:
+            stage.discard_staged()
+
+    # Refresh after hardlink cleanup, then change only the contents and ctime.
+    assert tree.digest() == base
     unchanged = tmp_path / "unchanged.py"
     stat = unchanged.stat()
-    reads = []
-    original = Path.read_bytes
-
-    def read(path):
-        if path == unchanged:
-            reads.append(path)
-        return original(path)
-
-    monkeypatch.setattr(Path, "read_bytes", read)
-    for v in (3, 4):
-        view = tree.stage_for_plan({"a.py": f"x = {v}".encode()}, base_digest=base)
-        assert _get_tree_index(view) is not None
-        view.discard_staged()
-    assert reads == [unchanged]
-    assert unchanged.stat().st_ctime_ns == stat.st_ctime_ns
     unchanged.write_text("x = 9")
     os.utime(unchanged, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     with pytest.raises(StaleTreeError):
         tree.stage_for_plan({"a.py": b"x = 3"}, base_digest=base)
 
 
-def test_preview_rejects_drift_during_index_read(tmp_path):
+@pytest.mark.parametrize("path", ["b.py", "kernels/b.h"])
+def test_preview_rejects_drift_during_planning(tmp_path, path):
     tree = SourceTree(str(tmp_path))
-    tree.write({"a.py": "x = 2", "b.py": "x = 1"})
-    view = tree.stage_for_plan({"a.py": b"x = 3"}, base_digest=tree.digest())
-    (tmp_path / "b.py").write_text("x = 4")
-    with pytest.raises(StaleTreeError):
-        _get_tree_index(view)
+    tree.write({"a.py": "x = 2", path: "x = 1"})
+    base = tree.digest()
+    warm = tree.stage_for_plan({}, base_digest=base)
+    try:
+        warm.verify_staged()
+    finally:
+        warm.discard_staged()
+    stage = tree.stage_for_plan({"a.py": b"x = 3"}, base_digest=base)
+    try:
+        (Path(stage.root) / path).write_text("x = 4")
+        stage.digest()  # Refreshing the signature cache must not mask drift.
+        with pytest.raises(StaleTreeError, match=path):
+            stage.verify_staged()
+    finally:
+        stage.discard_staged()
 
 
 def test_preview_path_guards_and_structural_changes(tmp_path):

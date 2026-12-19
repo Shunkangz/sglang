@@ -13,7 +13,7 @@ from typing import Iterator, Mapping, Optional, Sequence
 
 from sglang.srt.live_update.plan import STAGE_LEVEL, Level
 from sglang.srt.live_update.recorder import (
-    FORWARD_MARKER,
+    LIVE_ENTRIES,
     LOAD_MODEL_UTILS,
     LOADER,
     RUNNER,
@@ -53,7 +53,9 @@ _OVERLAP_BOUNDARIES = (
 _REQUIRED_MARKERS = {
     **{(SCHED, f"Scheduler.{name}"): stage for name, stage in _WORKER_STAGES.items()},
     (LOAD_MODEL_UTILS, "load_model_with_memory_saver"): Stage.WEIGHTS,
-    (LOADER, "*.load_model"): Stage.WEIGHTS,
+    (LOADER, "_initialize_model"): Stage.CONSTRUCT,
+    (SCHED, "Scheduler.__init__"): Stage.SCHED_INIT,
+    WORKER_MARKER: Stage.POST_CAPTURE,
     (RUNNER, f"ModelRunner.{_OVERLAP_START}"): Stage.WEIGHTS,
     (RUNNER, f"ModelRunner.{_OVERLAP_FINALIZE}"): Stage.WEIGHTS,
 }
@@ -203,7 +205,7 @@ def _check_init_model_worker(
 def check_stage_markers(
     sglang_root: Optional[Path] = None,
     markers: Mapping[tuple[str, str], Stage] = STAGE_MARKERS,
-    extra_markers: Sequence[tuple[str, str]] = (WORKER_MARKER, FORWARD_MARKER),
+    extra_markers: Sequence[tuple[str, str]] = (WORKER_MARKER, *LIVE_ENTRIES),
 ) -> tuple[str, ...]:
     """Return all marker and startup boundary errors (empty when valid)."""
     root = sglang_root if sglang_root is not None else _SGLANG_ROOT
@@ -238,6 +240,18 @@ def check_stage_markers(
             errors.append(
                 f"Synchronous marker callable not found: {rel_path}::{pattern}"
             )
+            continue
+        fn = parsed[fp].get(pattern)
+        stage = markers.get((rel_path, pattern))
+        if stage is not None and isinstance(fn, ast.FunctionDef):
+            decorators = [
+                ast.unparse(d)
+                for d in fn.decorator_list
+                if isinstance(d, ast.Call) and ast.unparse(d.func) == "record_stage"
+            ]
+            expected_decorator = f"record_stage(Stage.{stage.name})"
+            if decorators != [expected_decorator]:
+                errors.append(f"{rel_path}::{pattern} needs @{expected_decorator}")
 
     lmu_fp = root / LOAD_MODEL_UTILS
     if lmu_fp in parsed:

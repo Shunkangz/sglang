@@ -130,35 +130,6 @@ def _remove_tree_files(target_dir: Path) -> None:
     target_dir.rmdir()
 
 
-class _StagedIndexOverlay:
-    """Share unchanged parent-file parse facts while isolating candidate-only writes."""
-
-    __slots__ = ("_parent", "_shared_keys", "_local")
-
-    def __init__(
-        self, parent: dict[str, tuple[bytes, object]], shared_keys: frozenset[str]
-    ) -> None:
-        self._parent = parent
-        self._shared_keys = shared_keys
-        self._local: dict[str, tuple[bytes, object]] = {}
-
-    def get(self, key: str, default=None):
-        if key in self._local:
-            return self._local[key]
-        if key in self._shared_keys:
-            return self._parent.get(key, default)
-        return default
-
-    def __setitem__(self, key: str, value: tuple[bytes, object]) -> None:
-        if key in self._shared_keys:
-            self._parent[key] = value
-        else:
-            self._local[key] = value
-
-    def pop(self, key: str, default=None):
-        return self._local.pop(key, default)
-
-
 # One signature per path: (stat_key, raw_sha, optional_sem_sig).
 # sem_sig is computed lazily for weight/forward digests and reused whenever
 # raw_sha matches, so os.link()/os.unlink() ctime bumps during staging never
@@ -170,61 +141,6 @@ _SignatureCache = dict[str, tuple[tuple[int, int, int, int], bytes, bytes | None
 _TREE_DOMAIN = b"sglang-source-tree-v1\n"
 _WEIGHT_DOMAIN = b"sglang-weight-boundary-v1\n"
 _FORWARD_DOMAIN = b"sglang-forward-boundary-v1\n"
-
-
-class _PlanView:
-    """One read-only candidate for the built-in planner. No filesystem to publish."""
-
-    def __init__(
-        self, tree: SourceTree, changes: dict[str, bytes], base_digest: str
-    ) -> None:
-        self.base_root = tree._root
-        self.files: dict[str, tuple[bytes, Path | bytes]] = {}
-        live = hashlib.sha256(_TREE_DOMAIN)
-        target = live.copy()
-        weights = hashlib.sha256(_WEIGHT_DOMAIN)
-        forward = hashlib.sha256(_FORWARD_DOMAIN)
-        for rel, fp in tree._iter_tracked_files():
-            is_weight = rel.startswith(WEIGHT_BOUNDARY_PREFIXES)
-            is_forward = rel.startswith(FORWARD_BOUNDARY_PREFIXES)
-            need_sem = is_weight or is_forward
-            size, sha, sem = tree._file_signatures(rel, fp, need_sem=need_sem)
-            _add_file(live, rel, size, sha)
-            data = changes.get(rel)
-            if data is not None:
-                size, sha = len(data), hashlib.sha256(data).digest()
-                if need_sem:
-                    sem = _semantic_signature(rel, data, sha)
-            _add_file(target, rel, size, sha)
-            if is_weight:
-                _add_boundary(weights, rel, sem)
-            if is_forward:
-                _add_boundary(forward, rel, sem)
-            self.files[rel] = (sha, data if data is not None else fp)
-
-        current = live.hexdigest()
-        if current != base_digest or not changes.keys() <= self.files.keys():
-            raise StaleTreeError(
-                f"stale base_digest {base_digest!r} or missing file; current {current!r}"
-            )
-        self.file_cache = _StagedIndexOverlay(
-            tree._file_index_cache, frozenset(self.files.keys() - changes.keys())
-        )
-        self._digest = target.hexdigest()
-        self._weights = weights.hexdigest()
-        self._forward = forward.hexdigest()
-
-    def digest(self) -> str:
-        return self._digest
-
-    def weight_digest(self) -> str:
-        return self._weights
-
-    def forward_digest(self) -> str:
-        return self._forward
-
-    def discard_staged(self) -> None:
-        self.files.clear()
 
 
 def _semantic_signature(rel: str, data: bytes, raw_sha: bytes) -> bytes:
@@ -252,7 +168,6 @@ class SourceTree:
         root: str,
         *,
         _is_staged: bool = False,
-        _sig_cache: Optional[_SignatureCache] = None,
     ):
         # The engine's copy of the sglang package directory.
         root_path = Path(root)
@@ -263,12 +178,8 @@ class SourceTree:
         self._root = root_path.resolve()
         self.root = str(self._root)
         self._is_staged = _is_staged
-        # Reuse content-checked parse results across disposable staging trees.
-        # Only one entry per relative path. Plan builds fresh reverse edges.
-        self._file_index_cache: dict[str, tuple[bytes, object]] = {}
-        self._sig_cache: _SignatureCache = (
-            dict(_sig_cache) if _sig_cache is not None else {}
-        )
+        self._sig_cache: _SignatureCache = {}
+        self._staged_digests: dict[str, bytes] = {}
 
     @classmethod
     def _clone_tree(
@@ -278,7 +189,6 @@ class SourceTree:
         *,
         use_hardlinks: bool,
         is_staged: bool = False,
-        sig_cache: Optional[_SignatureCache] = None,
     ) -> SourceTree:
         src = src_root.resolve()
         if dst_root.exists() and any(dst_root.iterdir()):
@@ -317,7 +227,7 @@ class SourceTree:
             dirs_exist_ok=True,
             copy_function=copy_fn,
         )
-        return cls(str(dst_root), _is_staged=is_staged, _sig_cache=sig_cache)
+        return cls(str(dst_root), _is_staged=is_staged)
 
     @classmethod
     def copy_from(cls, package_root: str | Path, dest_root: str | Path) -> SourceTree:
@@ -394,11 +304,17 @@ class SourceTree:
 
     def digest(self) -> str:
         """Content digest of the tree; a commit names the digest it is based on."""
+        return self.manifest()[0]
+
+    def manifest(self) -> tuple[str, dict[str, bytes]]:
+        """Return the active tree digest and each file’s raw SHA-256 in one scan."""
+        hashes = {}
         h = hashlib.sha256(_TREE_DOMAIN)
         for rel, fp in self._iter_tracked_files():
             size, raw_sha, _ = self._file_signatures(rel, fp, need_sem=False)
             _add_file(h, rel, size, raw_sha)
-        return h.hexdigest()
+            hashes[rel] = raw_sha
+        return h.hexdigest(), hashes
 
     def weight_digest(self) -> str:
         """Conservative AST/binary digest of ``WEIGHT_BOUNDARY_PREFIXES`` (Part 2.3).
@@ -443,9 +359,7 @@ class SourceTree:
         """Snapshot raw bytes of every tracked file (including binary artifacts)."""
         return {rel: fp.read_bytes() for rel, fp in self._iter_tracked_files()}
 
-    def stage(
-        self, files: Mapping[str, Optional[str]], base_digest: str
-    ) -> SourceTree:
+    def stage(self, files: Mapping[str, Optional[str]], base_digest: str) -> SourceTree:
         """Apply ``files`` into a scratch copy without mutating ``self``."""
         normalized = self._validate_text_patch(files)
         return self.stage_bytes(
@@ -458,22 +372,16 @@ class SourceTree:
 
     def stage_for_plan(
         self, files: Mapping[str, bytes | None], base_digest: str
-    ) -> SourceTree | _PlanView:
-        """Overlay existing files only. Keep filesystem semantics for add/delete."""
-        normalized = self._validate_bytes_patch(files)
-        changes = {}
-        for rel, data in normalized.items():
-            if data is None or not (self._root / rel).is_file():
-                return self.stage_bytes(normalized, base_digest=base_digest)
-            changes[rel] = data
-        return _PlanView(self, changes, base_digest)
+    ) -> SourceTree:
+        """Stage the same filesystem candidate used for commit."""
+        return self.stage_bytes(files, base_digest=base_digest)
 
     def stage_bytes(
         self, files: Mapping[str, Optional[bytes]], base_digest: str
     ) -> SourceTree:
         """Apply raw-byte ``files`` into a hardlink-backed scratch copy."""
         normalized = self._validate_bytes_patch(files)
-        current = self.digest()
+        current, expected = self.manifest()
         if current != base_digest:
             raise StaleTreeError(
                 f"stale base_digest {base_digest!r} != current {current!r}"
@@ -487,18 +395,25 @@ class SourceTree:
                 stage_dir,
                 use_hardlinks=True,
                 is_staged=True,
-                sig_cache=self._sig_cache,
             )
-            shared_keys = frozenset(self._sig_cache) - set(normalized)
-            staged._sig_cache = _StagedIndexOverlay(self._sig_cache, shared_keys)
-            staged._file_index_cache = _StagedIndexOverlay(
-                self._file_index_cache, shared_keys
-            )
+            staged._staged_digests = expected
+            staged._sig_cache = self._sig_cache.copy()
             staged.write_bytes(normalized)
             return staged
         except Exception:
             _remove_tree_files(stage_dir)
             raise
+
+    def verify_staged(self) -> None:
+        """Detect drift of hardlinked files even after a fresh digest scan."""
+        if not self._is_staged:
+            return
+        remaining = self._staged_digests.copy()
+        for rel, fp in self._iter_tracked_files():
+            if remaining.pop(rel, None) != self._file_signatures(rel, fp)[1]:
+                raise StaleTreeError(f"Changed staged file: {rel}")
+        if remaining:
+            raise StaleTreeError(f"Missing staged file: {next(iter(remaining))}")
 
     def discard_staged(self) -> None:
         """Delete a scratch tree created by ``stage()``; refuses on non-staged trees."""
@@ -608,12 +523,9 @@ class SourceTree:
         }
 
         applied: list[str] = []
-        prev_idx = getattr(self, "_cached_tree_index", None)
         try:
             for rel, content in sorted(normalized.items()):
                 self._sig_cache.pop(rel, None)
-                if content is None:
-                    self._file_index_cache.pop(rel, None)
                 self._apply_one_bytes(
                     targets[rel],
                     content,
@@ -621,7 +533,6 @@ class SourceTree:
                 )
             importlib.invalidate_caches()
         except Exception as orig_exc:
-            self._cached_tree_index = None
             rb_errors: list[str] = []
             for rel in reversed(applied):
                 try:
@@ -634,13 +545,13 @@ class SourceTree:
                 ) from orig_exc
             raise
 
-        if prev_idx is not None and hasattr(prev_idx, "refresh_files"):
-            try:
-                prev_idx.refresh_files(list(normalized.keys()))
-            except Exception:
-                self._cached_tree_index = None
-        else:
-            self._cached_tree_index = None
+        if self._is_staged:
+            for rel, content in normalized.items():
+                if content is None:
+                    self._staged_digests.pop(rel, None)
+                else:
+                    self._staged_digests[rel] = hashlib.sha256(content).digest()
+
         return replaced
 
     def write(

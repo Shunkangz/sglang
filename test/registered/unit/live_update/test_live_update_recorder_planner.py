@@ -51,35 +51,33 @@ class TestDifferAndPlanner(CustomTestCase):
         self.assertEqual(d.changed, ())
         self.assertEqual(d.refused, ())
 
-    def test_differ_trailing_literal_default_vs_required_kwonly(self):
+    def test_differ_refuses_signature_changes(self):
         old = "def f(a, b=1):\n    return a + b\n"
-        ok_new = "def f(a, b=2, c=None, *, flag=False):\n    return a + b\n"
-        d_ok = diff_source(old, ok_new)
-        self.assertEqual(d_ok.changed, ("f",))
-        self.assertEqual(d_ok.refused, ())
+        optional_new = "def f(a, b=2, c=None, *, flag=False):\n    return a + b\n"
+        optional_change = diff_source(old, optional_new)
+        self.assertEqual(optional_change.changed, ())
+        self.assertTrue(optional_change.refused)
 
         # Required kwonly parameter (kw_default is None in AST) MUST be refused!
-        bad_new = "def f(a, b=1, *, req_kw):\n    return a + b\n"
-        d_bad = diff_source(old, bad_new)
-        self.assertEqual(d_bad.changed, ())
-        self.assertTrue(any("incompatible_signature" in r for r in d_bad.refused))
+        required_new = "def f(a, b=1, *, req_kw):\n    return a + b\n"
+        required_change = diff_source(old, required_new)
+        self.assertEqual(required_change.changed, ())
+        self.assertTrue(
+            any("structure_or_signature_changed" in r for r in required_change.refused)
+        )
 
-    def test_differ_private_helper_vs_public_helper(self):
+    def test_differ_refuses_new_helpers(self):
         old = "def run(x):\n    return x + 1\n"
         priv_new = (
             "def _helper(y):\n    return y * 2\n\ndef run(x):\n    return _helper(x)\n"
         )
         d_priv = diff_source(old, priv_new)
-        self.assertEqual(d_priv.changed, ("run",))
-        self.assertEqual(len(d_priv.added), 1)
-        self.assertEqual(d_priv.added[0].qualname, "_helper")
-        self.assertEqual(d_priv.added[0].callers, ("run",))
-        self.assertEqual(d_priv.refused, ())
+        self.assertTrue(d_priv.refused)
+        self.assertEqual(d_priv.changed, ())
 
-        # Public helper is refused in Stage A (could be imported across modules)
         pub_new = "def public_helper(y):\n    return y * 2\n\ndef run(x):\n    return public_helper(x)\n"
         d_pub = diff_source(old, pub_new)
-        self.assertTrue(any("definition_added" in r for r in d_pub.refused))
+        self.assertTrue(d_pub.refused)
 
     def test_differ_kernel_decorator_classification(self):
         old = "import triton\n@triton.jit\ndef _k(ptr):\n    pass\n"
@@ -302,21 +300,32 @@ class TestDifferAndPlanner(CustomTestCase):
             ):
                 (d / "__init__.py").write_text("")
             (pkg / "srt" / "model_loader" / "loader.py").write_text(
+                "from _rec import Stage, record_stage\n"
+                "@record_stage(Stage.CONSTRUCT)\n"
                 "def _initialize_model(): pass\n"
                 "class DefaultModelLoader:\n"
+                "    @record_stage(Stage.WEIGHTS)\n"
                 "    def load_model(self): pass\n"
             )
             (pkg / "srt" / "managers" / "scheduler.py").write_text(
                 "from sglang.srt.model_loader.loader import DefaultModelLoader, _initialize_model\n"
+                "from _rec import Stage, record_stage\n"
                 "class Scheduler:\n"
+                "    @record_stage(Stage.SCHED_INIT)\n"
+                "    def __init__(self): self.init_model_worker()\n"
+                "    @record_stage(Stage.LOAD_OTHER)\n"
                 "    def init_tp_model_worker(self):\n"
                 "        _initialize_model()\n"
                 "        DefaultModelLoader().load_model()\n"
+                "    @record_stage(Stage.POOLS)\n"
                 "    def init_memory_pools(self): pass\n"
+                "    @record_stage(Stage.BACKENDS)\n"
                 "    def init_all_attention_backends(self): pass\n"
+                "    @record_stage(Stage.GRAPHS)\n"
                 "    def init_all_cuda_graphs(self):\n"
                 "        from sglang.srt.models.m import fwd_fn\n"
                 "        fwd_fn()\n"
+                "    @record_stage(Stage.POST_CAPTURE)\n"
                 "    def init_model_worker(self):\n"
                 "        self.init_tp_model_worker()\n"
                 "        self.init_memory_pools()\n"
@@ -348,10 +357,16 @@ class TestDifferAndPlanner(CustomTestCase):
                 "from sglang.srt.managers.scheduler import Scheduler, _dispatch_event_loop_once\n"
                 "from sglang.srt.model_executor.model_runner import ModelRunner\n"
                 "from sglang.srt.models import m\n"
+                "rec.bind_process(rec.ProcessRole.RANK)\n"
                 "s = Scheduler(); r = ModelRunner()\n"
-                "s.init_model_worker()\n"
+                "assert rec.finish_warmup()\n"
+                "assert rec._STATE.tool_id is None\n"
                 "_dispatch_event_loop_once(lambda: r.forward(m.fwd_fn))\n"
+                "assert not rec.snapshot().monitoring_gap\n"
+                "assert not any('ModelRunner.forward' in k for k in rec.snapshot().functions)\n"
+                "assert set(rec.snapshot().functions['srt/models/m.py::fwd_fn']) == {rec.Stage.GRAPHS}\n"
                 "rec.disarm()\n"
+                "assert rec.snapshot().monitoring_gap\n"
                 "assert rec.snapshot().coverage_complete is True\n"
                 "m.post_disarm_unrecorded()\n"
                 "with rec.capture_scope(rec.Stage.GRAPHS):\n"

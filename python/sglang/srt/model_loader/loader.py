@@ -49,6 +49,7 @@ from sglang.srt.constants import GIB_BYTES
 from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_weights_iterator,
 )
+from sglang.srt.live_update.recorder import Stage, record_stage
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
@@ -345,6 +346,7 @@ def resolve_model_shared_experts(
     )
 
 
+@record_stage(Stage.CONSTRUCT)
 def _initialize_model(
     model_config: ModelConfig,
     load_config: LoadConfig,
