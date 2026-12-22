@@ -107,6 +107,36 @@ def test_preview_reuses_only_verified_files(tmp_path, monkeypatch):
         tree.stage_for_plan({"a.py": b"x = 3"}, base_digest=base)
 
 
+def test_recheck_reuses_only_the_same_verified_candidate(tmp_path, monkeypatch):
+    from sglang.srt.live_update import source_tree
+
+    tree = SourceTree(str(tmp_path))
+    path = "srt/models/example.py"
+    tree.write({path: "x = 1", "other.py": "from sglang.a import f"})
+    base = tree.digest()
+    tree.forward_digest()
+    signature = Mock(wraps=source_tree._semantic_signature)
+    monkeypatch.setattr(source_tree, "_semantic_signature", signature)
+    patch = {path: b"x = 2"}
+    preview = tree.stage_for_plan(patch, base_digest=base)
+    index = _get_tree_index(preview)
+    preview.discard_staged()
+    same = tree.stage_for_plan(patch, base_digest=base)
+    assert _get_tree_index(same) is index
+    assert signature.call_count == 1
+    changed = tree.stage_for_plan({path: b"x = 3"}, base_digest=base)
+    assert _get_tree_index(changed) is not index
+    assert changed.forward_digest() != same.forward_digest()
+    assert signature.call_count == 2
+    assert len(tree._preview_index) == 1
+    tree.write({"other.py": "from sglang.b import f"})
+    with pytest.raises(StaleTreeError):
+        tree.stage_for_plan(patch, base_digest=base)
+    fresh = _get_tree_index(tree.stage_for_plan(patch, base_digest=tree.digest()))
+    assert fresh.any_importers["b"] == {"other.py"}
+    assert "a" not in fresh.any_importers
+
+
 def test_preview_rejects_drift_during_index_read(tmp_path):
     tree = SourceTree(str(tmp_path))
     tree.write({"a.py": "x = 2", "b.py": "x = 1"})

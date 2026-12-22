@@ -9,12 +9,15 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import ast
 from collections import defaultdict
+from concurrent.futures import Future
+from contextlib import nullcontext
 import hashlib
 import linecache
+import logging
 from pathlib import Path
 import sys
 import types
-from typing import Any, Optional, Sequence
+from typing import Any, NamedTuple, Optional, Sequence
 import weakref
 
 import msgspec
@@ -309,10 +312,19 @@ def _clear_all_sglang_triton_caches() -> int:
     return cleared
 
 
+class _MoeWarmup(NamedTuple):
+    tx_id: str
+    previous: KernelBuild
+    build: KernelBuild
+    source: bytes
+    future: Future
+
+
 class TritonKernelAdapter(KernelAdapter):
     """Live rebinding adapter for ``@triton.jit`` kernels in ``kernels/`` and ``srt/``."""
 
     family: str = "triton.jit"
+    moe_path = "kernels/ops/moe/fused_moe_triton_kernels.py"
 
     def __init__(self) -> None:
         self._saved_state: dict[tuple[str, str], dict[str, Any]] = {}
@@ -321,6 +333,79 @@ class TritonKernelAdapter(KernelAdapter):
         self._last_op_impls: dict[str, Any] = {}
         self._last_unused_modules: tuple[int, ...] = ()
         self._tx_seq = 0
+        self._warmup: Optional[_MoeWarmup] = None
+        self._staged_tx: Optional[str] = None
+
+    @staticmethod
+    def _probe_sources(old, new):
+        source = Path(old.path).read_bytes()
+        raw = Path(new.path).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != new.digest or (
+            not old.is_baseline and hashlib.sha256(source).hexdigest() != old.digest
+        ):
+            raise ValueError("Triton build digest changed before probe")
+        return source, raw
+
+    def warmup_pending(self) -> bool:
+        return self._warmup is not None and not self._warmup.future.done()
+
+    def poll_warmup(self) -> bool:
+        """Surface compiler failures on the rank before reporting readiness."""
+        if self.warmup_pending():
+            return True
+        if self._warmup is not None:
+            try:
+                self._warmup.future.result()
+            except Exception:
+                self._warmup = None
+                raise
+        return False
+
+    def prepare_moe(self, tx_id, build, entries):
+        """One speculative candidate per rank, never a cached graph verdict."""
+        from sglang.srt.live_update.cuda_graph.triton_moe import start_moe_warmup
+
+        if self.warmup_pending():
+            raise RuntimeError("previous Triton warmup still running")
+        self._warmup = None
+        self._staged_tx = None
+        if build.name != self.moe_path or build.family != self.family:
+            return
+        (old,) = self.snapshot_bindings([build])
+        source, raw = self._probe_sources(old, build)
+        future = start_moe_warmup(source, raw, build.path, build.digest, entries)
+        self._warmup = _MoeWarmup(tx_id, old, build, source, future)
+
+    def stage_bindings(self, tx_id, builds):
+        # Only a matching, quiesced preflight may consume the warmed wrappers.
+        if (
+            self._warmup
+            and self._warmup.tx_id == tx_id
+            and list(builds) == [self._warmup.build]
+        ):
+            self._staged_tx = tx_id
+        else:
+            self._staged_tx = None
+            self._warmup = None
+
+    def discard_staged_bindings(self, tx_id):
+        if self._staged_tx == tx_id:
+            self._staged_tx = None
+        if (
+            self._warmup is not None
+            and self._warmup.tx_id == tx_id
+            and not self.warmup_pending()
+        ):
+            self._warmup = None
+
+    def _take_candidate(self, old, new, source):
+        if self._warmup is None or self.warmup_pending():
+            return None
+        tx_id, previous, build, original, future = self._warmup
+        self._warmup = None
+        if (tx_id, previous, build, original) != (self._staged_tx, old, new, source):
+            return None
+        return future.result()
 
     def owns(self, path: str) -> bool:
         return path.endswith(".py") and path.startswith(
@@ -429,7 +514,7 @@ class TritonKernelAdapter(KernelAdapter):
                     self._logical_builds.pop(kb.name, None)
                 # Pin compiled artifacts before clearing caches so live/stashed graphs keep valid CUmodules.
                 if _TRITON_ARTIFACTS.get(mod_name):
-                    self._pinned_builds[(kb.name, kb.digest)] = dict(
+                    self._pinned_builds.setdefault((kb.name, kb.digest), {}).update(
                         _TRITON_ARTIFACTS[mod_name]
                     )
                 _clear_all_sglang_triton_caches()
@@ -689,11 +774,65 @@ class TritonKernelAdapter(KernelAdapter):
         group: Any = None,
         active_entries: Optional[Sequence[Any]] = None,
     ) -> Optional[list[Any]]:
-        """Conservatively fail closed to RECAPTURE for Triton edits (cross-file inline helpers
-        and recompiled specializations require full caller-closure coverage before graph reuse)."""
+        """Probe only the two local MoE entry points, never arbitrary module initializers."""
+        from sglang.srt.live_update.cuda_graph.spec import (
+            GraphUpdateRefused,
+            KernelCommunication,
+        )
+        from sglang.srt.live_update.cuda_graph.triton_moe import (
+            MOE_PATH,
+            build_triton_moe_swaps,
+            staged_moe_kernels,
+        )
+
         self._last_op_impls = {}
         self._last_unused_modules = ()
-        return None
+        if (
+            communication is not KernelCommunication.LOCAL
+            or len(previous) != 1
+            or len(builds) != 1
+            or previous[0].name != MOE_PATH
+            or builds[0].name != MOE_PATH
+            or not active_entries
+            or self.snapshot_bindings(builds) != list(previous)
+        ):
+            return None
+        old, new = previous[0], builds[0]
+        try:
+            source, raw = self._probe_sources(old, new)
+            prepared = self._take_candidate(old, new, source)
+            logging.getLogger(__name__).info(
+                "Triton MoE graph candidate: prepared=%s", prepared is not None
+            )
+            scope = (
+                nullcontext(prepared)
+                if prepared is not None
+                else staged_moe_kernels(source, raw, new.path, new.digest)
+            )
+            with scope as candidate:
+                swaps, owners = build_triton_moe_swaps(
+                    path=new.name,
+                    old_source=source,
+                    new_source=raw,
+                    candidate=candidate,
+                    entries=active_entries,
+                    communication=communication,
+                )
+        except (
+            GraphUpdateRefused,
+            OSError,
+            SyntaxError,
+            TypeError,
+            ValueError,
+            KeyError,
+            AttributeError,
+        ) as exc:
+            logging.getLogger(__name__).info("Triton graph reuse refused: %s", exc)
+            return None
+        # Candidate launchers disappear after preflight. Graph GC, not activation
+        # or cache eviction, decides when the corresponding CUmodules can unload.
+        self._pinned_builds.setdefault((new.name, new.digest), {}).update(owners)
+        return swaps
 
     def consume_graph_swap_extras(self) -> tuple[dict[str, Any], tuple[int, ...]]:
         return dict(self._last_op_impls), tuple(self._last_unused_modules)

@@ -589,10 +589,10 @@ class _FileFacts(msgspec.Struct):
     has_kernel: bool = False
 
 
-def _read_verified(rel: str, source: Path | bytes, digest: bytes | None) -> bytes:
+def _read_verified(rel: str, source: Path | str | bytes, digest: bytes | None) -> bytes:
     if isinstance(source, bytes):
         return source
-    data = source.read_bytes()
+    data = Path(source).read_bytes()
     if digest is not None and hashlib.sha256(data).digest() != digest:
         raise StaleTreeError(f"source changed while planning: {rel}")
     return data
@@ -626,7 +626,7 @@ class _TreeIndex:
         self._build(view)
 
     def _index_one_file(
-        self, rel: str, py_file: Path | bytes, digest: bytes | None = None
+        self, rel: str, py_file: Path | str | bytes, digest: bytes | None = None
     ) -> None:
         if rel.startswith(("test/", "tests/", "srt/live_update/")):
             return
@@ -874,10 +874,20 @@ def _get_tree_index(
     if source_tree is None:
         return None
     if isinstance(source_tree, _PlanView):
+        # Prepare and the quiesced recheck independently hash the whole tree.
+        # Reuse only static edges, never the Plan or the process observations.
+        digest = source_tree.digest()
+        cached = source_tree.index_cache.get(digest)
+        if isinstance(cached, _TreeIndex):
+            return cached
         built = _TreeIndex(
             source_tree.base_root, source_tree.file_cache, view=source_tree
         )
-        return None if built._incomplete else built
+        if built._incomplete:
+            return None
+        source_tree.index_cache.clear()
+        source_tree.index_cache[digest] = built
+        return built
     root_path = Path(source_tree.root).resolve()
     if not root_path.is_dir():
         return None
@@ -1045,9 +1055,6 @@ def plan(
             elif r.role in (ProcessRole.RANK, ProcessRole.DETOKENIZER):
                 level = _max_level(level, Level.WARM_RESTART)
 
-    loaded_http = {f for r in http_recs for f in r.loaded_files}
-    loaded_detok = {f for r in detok_recs for f in r.loaded_files}
-    loaded_rank = {f for r in rank_recs for f in r.loaded_files}
     http_registered = {k for r in http_recs for k in r.registered}
     code_as_data_all = {k for r in records for k in r.code_as_data}
     code_as_data_files = {c.split("::", 1)[0] for c in code_as_data_all}
@@ -1061,9 +1068,6 @@ def plan(
     t_idx = _get_tree_index(source_tree)
 
     # Also collect module-scoped imports added across the candidate batch itself
-    newly_added_paths: set[str] = {
-        ch.path for ch in changes if ch.old is None and ch.new is not None
-    }
     candidate_mod_importers: dict[str, set[str]] = defaultdict(set)
     candidate_any_importers: dict[str, set[str]] = defaultdict(set)
     candidate_sym_importers: dict[tuple[str, str], set[str]] = defaultdict(set)

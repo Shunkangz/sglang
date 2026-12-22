@@ -252,6 +252,7 @@ class _RecorderState:
         self.forwarded: dict[int, CodeType] = {}
         self.local_armed_code_ids: set[int] = set()
         self.local_armed_codes: dict[int, CodeType] = {}
+        self.return_observer = None
         self.serving_started = False
         self.functions: dict[str, dict[Stage, tuple[str, ...]]] = {}
         self.registered: set[str] = set()
@@ -611,6 +612,64 @@ def install_triton_provenance_hook() -> None:
     jit_cls.run = _run
 
 
+@contextlib.contextmanager
+def observe_returns(select, callback, *, producers=None, calls=None):
+    """Observe every selected return, including calls after a stage-cache hit.
+
+    Reuse the recorder's tool id during a serialized graph build. Never replace
+    the exit handlers for stage markers or change the stage cache itself.
+    A producer callback receives the selected direct caller's key, code and
+    instruction offset. Never retain a frame, its locals or live activations.
+    Optional call sites are local to selected methods and this capture only.
+    """
+    state = _STATE
+    if (
+        state is None
+        or state.tool_id is None
+        or not state.general_armed
+        or state.monitoring_gap
+        or state.return_observer is not None
+    ):
+        yield False
+        return
+    mon = sys.monitoring
+    tid = state.tool_id
+    selected = {}
+    handlers = {}
+
+    def on_call(code, offset, fn, arg):
+        if (handler := handlers.get((id(code), offset))) is not None:
+            handler(fn, arg)
+
+    def consider(code, hit):
+        key, _, marker, is_fwd = hit
+        if marker is not None or is_fwd or id(code) in selected:
+            return
+        producer = producers.get(key) if producers else None
+        if producer is not None or select(key, code):
+            selected[id(code)] = (code, key, producer)
+            events = mon.events.PY_RETURN
+            if calls is not None and producer is None:
+                for offset, handler in calls(key, code).items():
+                    handlers[id(code), offset] = handler
+                    events |= mon.events.CALL
+            mon.set_local_events(tid, code, events)
+
+    if calls is not None:
+        previous = mon.register_callback(tid, mon.events.CALL, on_call)
+    state.return_observer = (consider, selected, callback)
+    try:
+        for code, hit in state.code_cache_by_id.copy().values():
+            consider(code, hit)
+        yield True
+    finally:
+        state.return_observer = None
+        for code, _, _ in selected.values():
+            mon.set_local_events(tid, code, 0)
+        if calls is not None:
+            mon.register_callback(tid, mon.events.CALL, previous)
+
+
 def _install_monitoring(state: _RecorderState) -> None:
     if sys.version_info < (3, 12) or not hasattr(sys, "monitoring"):
         raise RuntimeError(
@@ -670,6 +729,8 @@ def _install_monitoring(state: _RecorderState) -> None:
         hit = state.classify_code(code)
         if hit is False:
             return mon.DISABLE
+        if (observer := state.return_observer) is not None:
+            observer[0](code, hit)
         key, pair, marker_stage, is_fwd = hit
         stack = state.thread_stack()
 
@@ -716,6 +777,19 @@ def _install_monitoring(state: _RecorderState) -> None:
         return None
 
     def _on_exit(code: CodeType, offset: int, retval_or_exc: Any) -> Any:
+        if (observer := state.return_observer) is not None:
+            if (target := observer[1].get(id(code))) is not None:
+                if target[2] is None:
+                    observer[2](target[1], retval_or_exc)
+                else:
+                    caller = sys._getframe(1).f_back
+                    if caller is not None:
+                        parent = observer[1].get(id(caller.f_code))
+                        if parent is not None and parent[2] is None:
+                            target[2](
+                                parent[1], parent[0], caller.f_lasti, retval_or_exc
+                            )
+                return None
         if id(code) not in state.local_armed_code_ids:
             return None
         hit = state.classify_code(code)

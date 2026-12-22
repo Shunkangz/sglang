@@ -24,7 +24,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import msgspec
 
@@ -1242,6 +1242,7 @@ class CudaJitKernelAdapter(KernelAdapter):
             swaps, impls = build_cuda_jit_graph_swaps(
                 sid=sid,
                 manifest=old_binding.manifest,
+                candidate_manifest=new_binding.manifest,
                 old_module=old_binding.module,
                 new_module=new_binding.module,
                 old_modules=old_mods,

@@ -13,7 +13,7 @@ Every adapter policy here is strictly fail-closed:
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import msgspec
 
@@ -21,8 +21,6 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphSwap,
     GraphUpdateRefused,
     KernelCommunication,
-    KernelRef,
-    KernelSwap,
     OpSwap,
     is_collective,
 )
@@ -64,6 +62,14 @@ def classify_cuda_jit_communication(manifest: Any) -> KernelCommunication:
     spec_json = getattr(manifest, "spec_json", "") or ""
     if any(is_collective(dep) for dep in deps):
         return KernelCommunication.UNKNOWN
+    if "kernels/jit/csrc/moe/route_warp.cuh" in deps:
+        from sglang.srt.live_update.cuda_graph.route_warp import is_local_route_warp
+
+        return (
+            KernelCommunication.LOCAL
+            if is_local_route_warp(manifest)
+            else KernelCommunication.UNKNOWN
+        )
     for pfx in _LOCAL_CUDA_JIT_PREFIXES:
         stem = pfx.split("kernels/jit/csrc/", 1)[-1]
         if pfx in deps or stem in spec_json:
@@ -578,6 +584,7 @@ def build_cuda_jit_graph_swaps(
     *,
     sid: str,
     manifest: Any,
+    candidate_manifest: Any = None,
     old_module: Any,
     new_module: Any,
     old_modules: set[int],
@@ -587,6 +594,28 @@ def build_cuda_jit_graph_swaps(
     """Dispatch a CUDA JIT specialization to its certified swap policy (fail-closed)."""
     if communication is not KernelCommunication.LOCAL:
         return None, {}
+    if any(
+        path == "kernels/jit/csrc/moe/route_warp.cuh"
+        for path, _ in getattr(manifest, "deps", ())
+    ):
+        from sglang.srt.live_update.cuda_graph.route_warp import build_route_warp_swaps
+
+        if sid != getattr(manifest, "spec_id", None):
+            return None, {}
+        try:
+            swaps = build_route_warp_swaps(
+                previous=manifest,
+                candidate=candidate_manifest,
+                old_module=old_module,
+                new_module=new_module,
+                old_modules=old_modules,
+                entries=active_entries,
+                communication=communication,
+            )
+        except (GraphUpdateRefused, TypeError, ValueError, AttributeError) as exc:
+            logger.info("route_warp graph reuse refused: %s", exc)
+            return None, {}
+        return swaps, {}
     if _is_dense_activation_manifest(manifest):
         return build_dense_activation_swaps(
             sid=sid,
@@ -634,7 +663,6 @@ def build_triton_stage_swap(
     if not sites:
         return None, {}
     # Reject integer/index tensors in generic Triton stage canary (fail-closed).
-    import torch
 
     seen_keys: set[Any] = set()
     samples = []

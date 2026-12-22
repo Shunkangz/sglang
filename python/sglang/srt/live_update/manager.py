@@ -42,6 +42,7 @@ from sglang.srt.live_update.graph_lifecycle import (
 from sglang.srt.live_update.kernels import (
     KernelAdapter,
     KernelBuild,
+    TritonKernelAdapter,
     snapshot_triton_compiled_kernels,
     validate_kernel_builds,
 )
@@ -102,6 +103,7 @@ class EngineState(str, enum.Enum):
 
 class RankStep(str, enum.Enum):
     SNAPSHOT = "snapshot"
+    GRAPH_WARMUP = "graph_warmup"
     QUIESCE = "quiesce"
     ABORT = "abort"
     GRAPH_PREFLIGHT = "graph_preflight"
@@ -429,6 +431,8 @@ class RankUpdater:
         try:
             if step == RankStep.SNAPSHOT:
                 return self._reply(tx_id, step, record=self._snapshot_fn())
+            if step == RankStep.GRAPH_WARMUP:
+                return self._step_graph_warmup(tx_id, kernel_builds)
             if step == RankStep.QUIESCE:
                 return self._step_quiesce(tx_id)
             if step == RankStep.ABORT:
@@ -442,7 +446,11 @@ class RankUpdater:
                 )
             if step == RankStep.GRAPH_DECIDE:
                 return self._step_graph_decide(
-                    tx_id=tx_id, plan=plan, graph_command=graph_command
+                    tx_id=tx_id,
+                    plan=plan,
+                    graph_command=graph_command,
+                    old_files=old_files,
+                    files=files,
                 )
             if step == RankStep.SWAP_AND_FLUSH:
                 return self._step_swap_and_flush(
@@ -524,12 +532,40 @@ class RankUpdater:
                 except Exception:
                     pass
 
+    def _step_graph_warmup(self, tx_id, builds):
+        """Start or poll compilation. Never close admission or wait on the scheduler."""
+        if self._tx is not None:
+            raise RuntimeError("cannot precompile during a rank transaction")
+        pending = False
+        for adapter in self._kernels:
+            if not isinstance(adapter, TritonKernelAdapter) or self._graph_state is None:
+                continue
+            try:
+                if builds and not adapter.warmup_pending():
+                    (build,) = builds
+                    active = self._graph_state.active
+                    entries = active.graph_step.updater.registry.entries()
+                    adapter.prepare_moe(tx_id, build, entries)
+                pending |= adapter.poll_warmup()
+            except Exception as exc:
+                if not LiveUpdateManager._is_recoverable_error(str(exc)):
+                    raise
+                logger.info("Triton MoE graph warmup skipped: %s", type(exc).__name__)
+        return self._reply(tx_id, RankStep.GRAPH_WARMUP, busy=pending)
+
+    def graph_warmup_pending(self) -> bool:
+        return any(
+            isinstance(a, TritonKernelAdapter) and a.warmup_pending()
+            for a in self._kernels
+        )
+
     def _step_quiesce(self, tx_id: str) -> RankStepReply:
         if self._tx is not None:
             raise RuntimeError(
                 f"Rank already holds active tx_id={self._tx.tx_id!r} (state={self._tx.state!r})"
             )
-        if not self._scheduler.is_fully_idle():
+        # A timed-out prepare can leave a compile finishing in the background.
+        if self.graph_warmup_pending() or not self._scheduler.is_fully_idle():
             return self._reply(
                 tx_id, RankStep.QUIESCE, ok=False, busy=True, error="engine is busy"
             )
@@ -726,6 +762,8 @@ class RankUpdater:
         tx_id: str,
         plan: Optional[Plan],
         graph_command: Optional[GraphCommand],
+        old_files: Optional[Mapping[str, Optional[str]]] = None,
+        files: Optional[Mapping[str, Optional[str]]] = None,
     ) -> RankStepReply:
         if plan is None:
             raise ValueError("RankStep.GRAPH_DECIDE requires a Plan")
@@ -820,6 +858,42 @@ class RankUpdater:
             if swaps is None:
                 break
 
+        forward_refusals = []
+        if swaps is not None and files and old_files and active_entries:
+            from sglang.srt.live_update.cuda_graph.forward import (
+                FORWARD,
+                forward_swaps,
+                return_candidate,
+            )
+
+            for fn in plan.functions:
+                key = fn.function
+                if Stage.GRAPHS not in fn.stages or not (
+                    key == FORWARD or return_candidate(key)
+                ):
+                    continue
+                path = key.partition("::")[0]
+                old, new = old_files.get(path), files.get(path)
+                if not old or not new:
+                    continue
+                try:
+                    mappings = forward_swaps(key, old, new, active_entries)
+                except GraphUpdateRefused as exc:
+                    # Leave the function uncovered. The planner must still vote
+                    # RECAPTURE if it ran during capture, including mixed edits.
+                    forward_refusals.append(f"{key}: {exc}")
+                    logger.info("Forward graph reuse refused: %s: %s", key, exc)
+                else:
+                    for swap, launcher in mappings:
+                        name = swap.region if isinstance(swap, RegionSwap) else swap.op
+                        if name in op_impls:
+                            swaps = None
+                            break
+                        swaps.append(swap)
+                        op_impls[name] = launcher
+                    if swaps is None:
+                        break
+
         if swaps is None:
             gp = GraphPlan(
                 action=GraphAction.RECAPTURE,
@@ -846,7 +920,7 @@ class RankUpdater:
             tx_id,
             RankStep.GRAPH_DECIDE,
             graph_action=gp.action.value,
-            graph_reasons=gp.reasons,
+            graph_reasons=gp.reasons + tuple(forward_refusals),
             graph_cohort_id=act.cohort_id,
             graph_epoch=act.epoch,
         )
@@ -1456,7 +1530,7 @@ class RankUpdater:
         self, *, tx_id: str, graph_command: Optional[GraphCommand]
     ) -> RankStepReply:
         """Post-commit maintenance while gate stays closed: retire unreachable receipts & release old libs."""
-        ctx = self._require_tx(tx_id, "finalized")
+        self._require_tx(tx_id, "finalized")
         self._discard_adapter_staged(tx_id)
         if self._graph_state is None or graph_command is None:
             return self._reply(tx_id, RankStep.GRAPH_GC)
@@ -2060,6 +2134,17 @@ class LiveUpdateManager:
                 staged = disk_staged
             built_kernels = self._build_kernels_for_plan(staged, p, active_specs)
             tx_id = uuid.uuid4().hex[:12]
+            timings = {}
+            if (
+                self._graph_update_enabled
+                and p.level is Level.MODEL_FORWARD
+                and len(built_kernels) == 1
+                and built_kernels[0].family == TritonKernelAdapter.family
+                and built_kernels[0].name == TritonKernelAdapter.moe_path
+            ):
+                start = time.monotonic()
+                self._warmup_ranks(tx_id, self._expected_ranks(roster), built_kernels, budget)
+                timings["graph_warmup"] = round(time.monotonic() - start, 4)
             prep = PreparedUpdate(
                 tx_id=tx_id,
                 base_digest=base_digest,
@@ -2087,7 +2172,7 @@ class LiveUpdateManager:
                 tree_digest=st.tree_digest,
                 plan=p,
                 status=st,
-                seconds={"prepare": budget.elapsed()},
+                seconds={"prepare": budget.elapsed(), **timings},
             )
         except Exception as exc:
             self._publish_state(prior)
@@ -2096,6 +2181,25 @@ class LiveUpdateManager:
             return self._fail(str(exc), seconds={"prepare": budget.elapsed()})
         finally:
             self._lock.release()
+
+    def _warmup_ranks(self, tx_id, ranks, builds, budget):
+        """Keep the manager's preparation deadline while ranks continue serving."""
+        interval = 0.02
+        while True:
+            ok, replies, error = self._call_rank_quorum(
+                expected_ranks=ranks,
+                tx_id=tx_id,
+                step=RankStep.GRAPH_WARMUP,
+                kernel_builds=builds,
+                budget=budget,
+            )
+            if not ok:
+                raise RuntimeError(error)
+            if not any(r.busy for r in replies):
+                return
+            builds = ()  # Poll only: never restart a finished rank's compilation.
+            time.sleep(min(interval, budget.remaining()))
+            interval = min(0.2, interval * 2)
 
     def _build_kernels_for_plan(
         self,
@@ -2422,6 +2526,7 @@ class LiveUpdateManager:
                 )
             if self._sorted_roster() != tuple(roster):
                 raise RuntimeError("process roster changed during quiesce")
+            t_records = time.monotonic()
             rank_records = [r.record for r in q_replies if r.record is not None]
             non_rank = [
                 r
@@ -2437,6 +2542,8 @@ class LiveUpdateManager:
                     raise RuntimeError(
                         f"loaded kernel specializations changed since prepare: {expected_loaded_kernels} -> {fresh_specs}"
                     )
+            timings["recheck_records"] = round(time.monotonic() - t_records, 4)
+            t_plan = time.monotonic()
             staged, _, _, _, fresh_plan, cand_w, cand_f, _, _ = (
                 self._stage_and_plan_bytes(
                     base_digest=base_digest,
@@ -2446,6 +2553,7 @@ class LiveUpdateManager:
                 )
             )
             staged.discard_staged()
+            timings["recheck_plan"] = round(time.monotonic() - t_plan, 4)
             if cand_w != expected_w or cand_f != expected_f:
                 raise RuntimeError("candidate boundary digest changed since prepare")
             if _plan_digest(fresh_plan) != _plan_digest(expected_plan):
@@ -2846,12 +2954,15 @@ class LiveUpdateManager:
     ) -> Optional[LiveUpdateReply]:
         """Write SourceTree -> gated FINALIZE -> parent commit point -> GRAPH_GC -> RESUME."""
         try:
+            t_write = time.monotonic()
             undo_bytes, written_digest = write_tree_fn()
+            timings["write_tree"] = round(time.monotonic() - t_write, 4)
         except Exception as exc:
             return self._recover_to_last_good(
                 tx_id=tx_id, plan=plan, timings=timings, error=str(exc), budget=budget
             )
 
+        t_finalize = time.monotonic()
         fin_cmd = GraphCommand(mode="commit", route="finalize")
         f_ok, _, f_err = self._call_rank_quorum(
             expected_ranks=expected_ranks,
@@ -2868,6 +2979,7 @@ class LiveUpdateManager:
 
         # Parent commit point: publish new digest, history, epoch, cohort, and kernel bindings.
         commit_parent_state_fn(undo_bytes, written_digest)
+        timings["finalize"] = round(time.monotonic() - t_finalize, 4)
 
         # Post-commit maintenance while scheduler admission stays closed.
         t_gc = time.monotonic()
@@ -2906,6 +3018,7 @@ class LiveUpdateManager:
                 " | ".join(restart_notes),
             )
 
+        t_resume = time.monotonic()
         res_ok, _, res_err = self._call_rank_quorum(
             expected_ranks=expected_ranks,
             tx_id=tx_id,
@@ -2914,6 +3027,7 @@ class LiveUpdateManager:
             floor_s=5.0,
             destructive=True,
         )
+        timings["resume"] = round(time.monotonic() - t_resume, 4)
         if not res_ok:
             return self._recover_to_last_good(
                 tx_id=tx_id,
@@ -3078,6 +3192,17 @@ class LiveUpdateManager:
 
         # 2. GRAPH_DECIDE: run adapter probes/canaries and local GraphStep.decide, then vote.
         if preflight_ready:
+            from sglang.srt.live_update.cuda_graph.forward import (
+                FORWARD,
+                return_candidate,
+            )
+
+            paths = {
+                fn.function.partition("::")[0]
+                for fn in plan.functions
+                if Stage.GRAPHS in fn.stages
+                and (fn.function == FORWARD or return_candidate(fn.function))
+            }
             t_dec = time.monotonic()
             d_ok, d_replies, d_err = self._call_rank_quorum(
                 expected_ranks=expected_ranks,
@@ -3085,6 +3210,8 @@ class LiveUpdateManager:
                 step=RankStep.GRAPH_DECIDE,
                 budget=budget,
                 plan=plan,
+                old_files={p: old_files[p] for p in paths if p in old_files} or None,
+                files={p: files[p] for p in paths if p in files} or None,
                 graph_command=GraphCommand(
                     mode="commit", route="plan", expected_epoch=prev_ep
                 ),
@@ -4054,7 +4181,7 @@ class LiveUpdateManager:
     ) -> LiveUpdateReply:
         prep = bundle.prepared
         expected_ranks = self._expected_ranks(bundle.roster)
-        timings: dict[str, float] = {}
+        timings: dict[str, float] = {"resolve_bundle": budget.elapsed()}
         self._publish_state(EngineState.UPDATING)
 
         def _cleanup_on_quiesce_fail(only_busy: bool) -> None:
@@ -4214,13 +4341,16 @@ class LiveUpdateManager:
                     budget=budget,
                 )
         finally:
+            t_discard = time.monotonic()
             bundle.staged_tree.discard_staged()
+            timings["discard_staged"] = round(time.monotonic() - t_discard, 4)
         if b_err is not None:
             return b_err
 
         # Refresh committed entry's `loaded_kernels` with post-activation manifest tokens
         # (e.g. replaced CUDA JIT manifests) so subsequent rollback matches cleanly.
         if self._history and prep.kernel_builds:
+            t_refresh = time.monotonic()
             post_recs = self._supervisor.collect_records()
             post_specs = tuple(
                 sorted({k for r in post_recs for k in r.loaded_kernels})
@@ -4229,6 +4359,7 @@ class LiveUpdateManager:
                 self._history[-1] = msgspec.structs.replace(
                     self._history[-1], loaded_kernels=post_specs
                 )
+            timings["refresh_records"] = round(time.monotonic() - t_refresh, 4)
 
         st = self._publish_state(EngineState.SERVING, last_error="")
         timings["commit"] = budget.elapsed()

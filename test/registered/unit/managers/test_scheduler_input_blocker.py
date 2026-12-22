@@ -178,6 +178,25 @@ class TestSchedulerInputBlockerPending(CustomTestCase):
         return scheduler
 
     @patch("sglang.srt.managers.scheduler.time.sleep")
+    def test_idle_spin_yields_only_while_live_update_compiles(self, sleep):
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.idle_sleeper = None
+        scheduler.input_blocker = None
+        scheduler.live_update_updater = None
+        scheduler.maybe_sleep_on_idle()
+        updater = scheduler.live_update_updater = Mock()
+        updater.graph_warmup_pending.return_value = False
+        scheduler.maybe_sleep_on_idle()
+        sleep.assert_not_called()
+        updater.graph_warmup_pending.return_value = True
+        scheduler.maybe_sleep_on_idle()
+        sleep.assert_called_once_with(0)
+        scheduler.idle_sleeper = Mock()
+        scheduler.maybe_sleep_on_idle()
+        scheduler.idle_sleeper.maybe_sleep.assert_called_once_with()
+        sleep.assert_called_once_with(0)
+
+    @patch("sglang.srt.managers.scheduler.time.sleep")
     def test_pending_input_keeps_polling_until_guards_and_deferred_tail_drain(
         self, sleep
     ):

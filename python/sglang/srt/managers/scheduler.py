@@ -8056,6 +8056,11 @@ class Scheduler(
                 time.sleep(0 if self.input_blocker.needs_polling() else 0.001)
                 return
             self.idle_sleeper.maybe_sleep()
+        elif (updater := getattr(self, "live_update_updater", None)) is not None:
+            # An idle spin loop can starve the background Triton compiler each
+            # time it reacquires the GIL after cache I/O. Keep polling requests.
+            if updater.graph_warmup_pending():
+                time.sleep(0)
 
     def handle_freeze_gc(self, recv_req: FreezeGCReq):
         """Handle freeze_gc request: freeze scheduler's GC and forward to detokenizer."""

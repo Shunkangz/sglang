@@ -8,7 +8,7 @@ import hashlib
 import tempfile
 import types
 import unittest
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 from unittest.mock import patch
@@ -23,9 +23,6 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphPlan,
     GraphRollbackError,
     GraphUpdateRefused,
-    KernelCommunication,
-    KernelRef,
-    KernelSwap,
 )
 from sglang.srt.live_update.graph_lifecycle import (
     GraphCommand,
@@ -424,6 +421,73 @@ class TestCudaGraphIntegration(CustomTestCase):
             graph_update_enabled=graph_enabled,
         )
         return mgr, tree, sup, (s0, s1), (gs0, gs1), (c0, c1), mod
+
+    def test_prepare_polls_all_ranks_without_closing_admission(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr, tree, sup, schedulers, states, _, _ = self._make_env(tmp)
+            build = KernelBuild(
+                family=TritonKernelAdapter.family,
+                name=TritonKernelAdapter.moe_path,
+                path="staged",
+                digest="test",
+            )
+            for updater, state in zip(sup.updaters, states):
+                updater._kernels = (TritonKernelAdapter(),)
+                state.active.graph_step.updater = types.SimpleNamespace(
+                    registry=types.SimpleNamespace(entries=lambda: [])
+                )
+            before = tree.digest()
+            with (
+                patch.object(mgr, "_build_kernels_for_plan", return_value=(build,)),
+                patch.object(TritonKernelAdapter, "prepare_moe") as start,
+                patch.object(
+                    TritonKernelAdapter,
+                    "poll_warmup",
+                    side_effect=[False, True, False, False],
+                ),
+                patch("sglang.srt.live_update.manager.time.sleep") as delay,
+            ):
+                result = mgr.prepare(
+                    files={"srt/mod.py": "def fwd(x):\n    return x + 2\n"},
+                    base_digest=before,
+                )
+            self.assertTrue(result.success, result.message)
+            self.assertIn("graph_warmup", result.seconds)
+            delay.assert_called_once_with(0.02)
+            self.assertEqual(start.call_count, 2)
+            self.assertEqual(sup.steps_seen, [RankStep.GRAPH_WARMUP] * 2)
+            self.assertEqual(tree.digest(), before)
+            self.assertTrue(all(not s.events for s in schedulers))
+            self.assertTrue(all(u._tx is None for u in sup.updaters))
+            self.assertFalse(sup.updaters[0].graph_warmup_pending())
+            with patch.object(TritonKernelAdapter, "warmup_pending", return_value=True):
+                self.assertTrue(sup.updaters[0].graph_warmup_pending())
+                reply = sup.updaters[0].handle_step(result.tx_id, RankStep.QUIESCE)
+                self.assertTrue(reply.busy)
+                self.assertFalse(reply.ok)
+            mgr._discard_pending()
+
+    def test_warmup_failure_falls_back_only_for_recoverable_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, sup, *_ = self._make_env(tmp)
+            rank = sup.updaters[0]
+            adapter = TritonKernelAdapter()
+            rank._kernels = (adapter,)
+            with patch.object(
+                adapter,
+                "poll_warmup",
+                side_effect=[
+                    GraphUpdateRefused("unsupported specialization"),
+                    RuntimeError("CUDA illegal memory access"),
+                ],
+            ):
+                cold = rank.handle_step("cold", RankStep.GRAPH_WARMUP)
+                fatal = rank.handle_step("fatal", RankStep.GRAPH_WARMUP)
+            self.assertTrue(cold.ok)
+            self.assertFalse(cold.busy)
+            self.assertFalse(fatal.ok)
+            self.assertIn("illegal memory access", fatal.error)
+            self.assertIsNone(rank._tx)
 
     def test_flag_off_keeps_exact_four_step_protocol(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

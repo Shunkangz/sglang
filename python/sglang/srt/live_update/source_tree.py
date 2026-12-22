@@ -179,7 +179,8 @@ class _PlanView:
         self, tree: SourceTree, changes: dict[str, bytes], base_digest: str
     ) -> None:
         self.base_root = tree._root
-        self.files: dict[str, tuple[bytes, Path | bytes]] = {}
+        self.files: dict[str, tuple[bytes, str | bytes]] = {}
+        candidate_semantics = {}
         live = hashlib.sha256(_TREE_DOMAIN)
         target = live.copy()
         weights = hashlib.sha256(_WEIGHT_DOMAIN)
@@ -194,7 +195,13 @@ class _PlanView:
             if data is not None:
                 size, sha = len(data), hashlib.sha256(data).digest()
                 if need_sem:
-                    sem = _semantic_signature(rel, data, sha)
+                    cached = tree._preview_semantics.get(rel)
+                    sem = (
+                        cached[1]
+                        if cached is not None and cached[0] == sha
+                        else _semantic_signature(rel, data, sha)
+                    )
+                    candidate_semantics[rel] = (sha, sem)
             _add_file(target, rel, size, sha)
             if is_weight:
                 _add_boundary(weights, rel, sem)
@@ -210,6 +217,8 @@ class _PlanView:
         self.file_cache = _StagedIndexOverlay(
             tree._file_index_cache, frozenset(self.files.keys() - changes.keys())
         )
+        tree._preview_semantics = candidate_semantics
+        self.index_cache = tree._preview_index
         self._digest = target.hexdigest()
         self._weights = weights.hexdigest()
         self._forward = forward.hexdigest()
@@ -264,8 +273,11 @@ class SourceTree:
         self.root = str(self._root)
         self._is_staged = _is_staged
         # Reuse content-checked parse results across disposable staging trees.
-        # Only one entry per relative path. Plan builds fresh reverse edges.
+        # Only one entry per relative path. Keep the last preview separate from
+        # the live cache: a speculative edit must never mutate the live index.
         self._file_index_cache: dict[str, tuple[bytes, object]] = {}
+        self._preview_semantics: dict[str, tuple[bytes, bytes]] = {}
+        self._preview_index: dict[str, object] = {}
         self._sig_cache: _SignatureCache = (
             dict(_sig_cache) if _sig_cache is not None else {}
         )
@@ -343,12 +355,12 @@ class SourceTree:
             raise InvalidSourcePathError(f"Path escapes source tree root: {rel_path!r}")
         return norm, cur
 
-    def _iter_tracked_files(self) -> Iterable[tuple[str, Path]]:
+    def _iter_tracked_files(self) -> Iterable[tuple[str, str]]:
         if not self._root.is_dir():
             raise FileNotFoundError(f"SourceTree root does not exist: {self.root}")
-        entries: list[tuple[str, Path]] = []
-        # Keep the directory-entry type information until after filtering. Calling
-        # Path.is_symlink() and relative_to() for every file dominated hot scans.
+        entries: list[tuple[str, str]] = []
+        # Avoid constructing thousands of Path objects on cache hits. Always
+        # rescan the directories and stat the current paths on every pass.
         todo = [(str(self._root), "")]
         while todo:
             directory, prefix = todo.pop()
@@ -366,14 +378,14 @@ class SourceTree:
                             raise InvalidSourcePathError(
                                 f"Symlink found inside source tree: {entry.path}"
                             )
-                        entries.append((rel, Path(entry.path)))
+                        entries.append((rel, entry.path))
         entries.sort(key=lambda item: item[0])
         return entries
 
     def _file_signatures(
-        self, rel: str, fp: Path, *, need_sem: bool = False
+        self, rel: str, fp: str, *, need_sem: bool = False
     ) -> tuple[int, bytes, Optional[bytes]]:
-        st = fp.stat()
+        st = os.stat(fp)
         key = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
         cached = self._sig_cache.get(rel)
         if (
@@ -382,7 +394,7 @@ class SourceTree:
             and (not need_sem or cached[2] is not None)
         ):
             return st.st_size, cached[1], cached[2]
-        data = fp.read_bytes()
+        data = Path(fp).read_bytes()
         raw_sha = hashlib.sha256(data).digest()
         sem_sig: Optional[bytes] = (
             cached[2] if cached is not None and cached[1] == raw_sha else None
@@ -441,7 +453,7 @@ class SourceTree:
 
     def read_all_bytes(self) -> dict[str, bytes]:
         """Snapshot raw bytes of every tracked file (including binary artifacts)."""
-        return {rel: fp.read_bytes() for rel, fp in self._iter_tracked_files()}
+        return {rel: Path(fp).read_bytes() for rel, fp in self._iter_tracked_files()}
 
     def stage(
         self, files: Mapping[str, Optional[str]], base_digest: str

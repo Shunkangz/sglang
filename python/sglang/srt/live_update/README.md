@@ -53,3 +53,134 @@ The following remaining dynamic Python / CUDA edge cases are handled by explicit
 6. **Bounded Source History**:
    - The parent retains the launch version, the current version, and up to 8 additional source versions (`_TREE_LIMIT = 10`, `_ROLLBACK_LIMIT = 8`), sharing immutable file `bytes` for unchanged files. Check `status.rollback_depth` and `status.retained_versions` in `/server_info`; if an older digest has been evicted, re-submit the desired files or restart on the launch digest.
 
+## Automatic CUDA graph reuse
+
+Set `SGLANG_LIVE_UPDATE_CUDA_GRAPH=1` before starting the live-update server.
+Use the usual `/live_update` prepare/commit requests with complete changed files.
+The client does not supply CUDA handles, a swap mapping, or a forced graph action.
+
+Prepare and Commit independently scan the source tree. The built-in planner
+can reuse the last preview's static dependency index only when the entire
+candidate digest matches. It still recomputes the plan with fresh process
+records after quiescence. `seconds.recheck_records` and `seconds.recheck_plan`
+separate these costs from graph validation and installation. The overall
+`seconds.commit` includes these stages; do not add them to the total.
+
+- **Triton MoE:** only body edits to the supported local JIT entry points qualify.
+  For a single MoE kernel file in a forward update, Prepare asks each rank
+  to compile recorded specializations in the background using argument types
+  and constants, without launching the candidate or closing admission.
+  `seconds.graph_warmup` is part of Prepare and includes rank polling
+  (20 ms backoff doubling up to 200 ms). While compilation is pending, an
+  idle scheduler without an idle sleeper yields between request polls.
+  `worker_cpu_ms` counts only the warmup thread's CPU time, excluding
+  subprocesses and waits.
+  Commit rechecks the transaction, source bytes and active bindings. A miss
+  or recoverable compilation failure uses the normal cold probe path.
+  Warmup never substitutes for coverage, canary or replay checks.
+  The adapter checks the host code, launch configurations, and captured
+  specializations using private input buffers. This is not general FP8 support.
+  The `Triton MoE graph probes` log separates scanning, sample setup,
+  candidate eager dispatch and other checks. `target_eager_ms` includes
+  lazy compilation or cache lookup and host dispatch. It does not measure
+  isolated compiler or GPU execution time.
+- **CUDA JIT:** the local `route_warp` policy requires compatible build manifests
+  and complete probe coverage, including both expert IDs and routing weights.
+  Both local JIT policies capture the old and new launches once per scratch
+  sample. The canary repoints the old probe and compares its replay with
+  the new eager output. Neither the probe nor its verdict is reused across
+  samples, commits, or rollbacks.
+- **Post-logits:** the full-vocabulary branch of `LogitsProcessor.forward` records
+  an empty node after `_get_logits` during the original capture. Up to four
+  consecutive in-place scalar calls (`mul_`, `add_`, `sub_`, `div_`,
+  `clamp_min_`, `clamp_max_`) immediately before or after the marker can
+  replace that node. For example, `logits.add_(1)` followed by
+  `logits.div_(4)` preserves both launches in order. Operands must be finite
+  numeric literals in [-65504, 65504] and divisors must be nonzero.
+  The rest of the file must match at the AST level. Replay is checked against
+  the **new** eager operations. A subsequent edit can replace a previously
+  installed chain when the recorded site still owns all its nodes. A fresh
+  capture with existing operations outside the marker is not equivalent and
+  requires recapture. Arbitrary forward edits and collectives are not covered.
+- **Automatic forward outputs:** during graph construction the stage recorder
+  observes single-exit `forward`, `forward_cuda` and `forward_native` methods
+  under `srt/models/` and `srt/layers/`. It keys each output slot by source
+  path and qualified method name, including repeated calls across layers.
+  No decorator or per-model mapping is needed. For example, given a final
+  `y = self.proj(x)` followed by `return y`, insert `y.mul_(0.5)` between
+  those statements. The same scalar restrictions as above apply. The method
+  must be undecorated, the producer unchanged, and the output a nonempty
+  contiguous 2-D CUDA tensor (FP16, BF16 or FP32). Use only mutable local
+  activations, not weights or persistent state.
+  Missing observations, nested manual recordings, unsupported edges, changes
+  outside the supported chains, or failed replay checks prevent mapping.
+  The slot is an `OpSwap` after the producer, not a `RegionSwap` of its body.
+- **Inside a decoder:** insert a scalar chain immediately after a direct,
+  top-level `x = self.<member>.prepare(x, batch, ...)`. Both positional
+  arguments must be local names. Unchanged keyword arguments (including
+  `**kwargs`) are supported. The producer must be `StageBoundary.prepare`;
+  the member name is not prescribed. The recorder matches its return to
+  the caller's instruction position, then keys the slot by method and member
+  so inserting lines earlier in the method does not shift the mapping.
+  A tuple return from the decoder is fine; the prepared activation itself
+  must be a supported tensor.
+
+  For example, the same update can add `x.mul_(0.875)` after attention input
+  preparation and `x.mul_(0.75)` after FFN input preparation. The attention
+  backend, MLP and communication nodes are not replaced. Each changed member
+  must have exactly one direct call in the method and one recorded slot per
+  invocation on each graph. Missing source positions, ambiguous sites,
+  removed chains or a failed check at **any** changed site cause fallback
+  for the whole update. This is not arbitrary region discovery.
+- **Automatic terminal regions:** a single-exit method ending in
+  `y = x.neg(); return y` can change to `y = x.tanh(); y.neg_(); return y`
+  without a decorator. The recorder observes the native tensor call and the
+  method return during capture. The first operation must allocate a separate
+  output; up to three further operations may modify that output in place.
+  Supported methods are `neg`, `abs`, `tanh`, and `sigmoid` (with `_` for
+  subsequent operations). The tensors must have the same supported 2-D layout
+  and disjoint storage. The input and output variable names and all other
+  statements must stay unchanged.
+
+  A `RegionSwap` writes to the original output buffer and uses
+  `REINSTANTIATE` even when the kernel count changes. The canary compares
+  replay against the **new** eager chain, not the old computation. Adding
+  the first allocating operation to a method without such a captured region
+  requires a full capture. Unrecognized bytecode, missing sites, branching,
+  unsupported launches or a failed canary also require recapture.
+- **Inside a forward, with two tensor inputs:** given consecutive top-level
+  statements `gate = x.sigmoid(); mid = gate.mul(x); y = mid.neg()`, the
+  middle computation can change to `mid = gate.add(x); mid.tanh_()`.
+  The original `sigmoid` and `neg` calls remain in the graph. They expose
+  `x` and `mid` at capture time, while the binary call exposes `gate`.
+  Variable names are arbitrary but the operands must remain in this order.
+  The binary method must be `add`, `sub`, or `mul`, followed by at most
+  three supported in-place unary methods. The producer must remain unchanged.
+  Only one such gate per method is recognized. Broadcasting, aliased inputs
+  or missing calls prevent reuse.
+- **Adjacent gate and output:** if `y = mid.neg(); return y` is also a
+  recorded terminal region, the same edit can replace it with
+  `y = mid.abs(); y.neg_(); return y` while changing the gate above.
+  Each gate must write exactly the buffer its paired terminal region reads.
+  The two chains must own disjoint nodes, and both must pass their own
+  replay checks. Changes elsewhere in the method still require recapture.
+  A change in the number of recorded calls invalidates the plan even if
+  the remaining tensors have the same layouts.
+- **A forward region and a local JIT edit:** a verified `RegionSwap` and
+  `KernelSwap` can share one `REINSTANTIATE` transaction. The adapter must
+  identify the changed sources and verify every captured specialization
+  with an unchanged launcher. The planner rejects overlapping sources or
+  nodes, and apply rechecks live nodes and launches before installing the
+  edited clones. Only input dependencies of repointed kernels may be
+  serialized. Additional op swaps, independent topology edits, private
+  dispatch switches, and schedule-only regions require a separate update
+  or full recapture.
+
+When edits are combined, all affected code must be covered on every rank.
+Inspect `graph_action` and `seconds` in the reply: `patch` or `reinstantiate`
+with `graph_apply` and no `graph_recapture` indicates reuse. A successful
+commit alone does not establish reuse. A failed probe or missing mapping can
+still result in a successful full recapture. Verify rollback using the original
+source digest and output values; unchanged greedy tokens alone cannot detect
+a positive rescaling of logits.
+
