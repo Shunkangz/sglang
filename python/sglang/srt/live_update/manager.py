@@ -292,6 +292,7 @@ class _RankTx:
         self.graph_receipt: Any = None
         self.graph_applied: bool = False
         self.pre_swap_triton_pins: list[Any] = []
+        self.backend_lease = None
 
 
 class RankUpdater:
@@ -862,10 +863,11 @@ class RankUpdater:
         if swaps is not None and files and old_files and active_entries:
             from sglang.srt.live_update.cuda_graph.forward import (
                 FORWARD,
-                forward_swaps,
                 return_candidate,
+                source_swaps,
             )
 
+            by_source = {}
             for fn in plan.functions:
                 key = fn.function
                 if Stage.GRAPHS not in fn.stages or not (
@@ -873,16 +875,19 @@ class RankUpdater:
                 ):
                     continue
                 path = key.partition("::")[0]
+                by_source.setdefault(path, []).append(key)
+            for path, keys in by_source.items():
                 old, new = old_files.get(path), files.get(path)
                 if not old or not new:
                     continue
                 try:
-                    mappings = forward_swaps(key, old, new, active_entries)
+                    mappings = source_swaps(keys, old, new, active_entries)
                 except GraphUpdateRefused as exc:
                     # Leave the function uncovered. The planner must still vote
                     # RECAPTURE if it ran during capture, including mixed edits.
-                    forward_refusals.append(f"{key}: {exc}")
-                    logger.info("Forward graph reuse refused: %s: %s", key, exc)
+                    reason = f"{', '.join(keys)}: {exc}"
+                    forward_refusals.append(reason)
+                    logger.info("Forward graph reuse refused: %s", reason)
                 else:
                     for swap, launcher in mappings:
                         name = swap.region if isinstance(swap, RegionSwap) else swap.op
@@ -893,6 +898,21 @@ class RankUpdater:
                         op_impls[name] = launcher
                     if swaps is None:
                         break
+
+        if Stage.BACKENDS in plan.rerun and active_entries and swaps == []:
+            from sglang.srt.live_update.backend_reuse import (
+                BackendLease,
+                equivalent_factory,
+            )
+
+            if equivalent_factory(plan, old_files, files):
+                ctx.backend_lease = BackendLease.capture(
+                    getattr(self._scheduler, "runner", None)
+                )
+                if ctx.backend_lease is not None:
+                    # Local decision only. Keep the original plan for the rank
+                    # vote and for a fresh backend on any fallback.
+                    plan = msgspec.structs.replace(plan, rerun=(Stage.GRAPHS,))
 
         if swaps is None:
             gp = GraphPlan(
@@ -996,6 +1016,21 @@ class RankUpdater:
             "undo",
         )
         if in_place_graph:
+            if Stage.BACKENDS in plan.rerun:
+                from sglang.srt.live_update.backend_reuse import equivalent_factory
+
+                if ctx.graph_route == "undo":
+                    ctx.backend_lease = self._graph_state.active.backend_leases.get(
+                        graph_command.receipt_id
+                    )
+                if (
+                    not equivalent_factory(plan, old_files, files)
+                    or ctx.backend_lease is None
+                    or not ctx.backend_lease.matches(self._scheduler.runner)
+                ):
+                    raise RuntimeError(
+                        "Attention backend or graph buffer changed before swap"
+                    )
             ctx.baseline_sig = (
                 ctx.preflight_model_sig or self._scheduler.capture_model_signature()
             )
@@ -1120,6 +1155,12 @@ class RankUpdater:
         g_summary: Optional[dict[str, Any]] = None
         storage_rebuilt = plan.level == Level.MODEL_FORWARD
 
+        if route in ("reuse", "undo") and ctx.backend_lease is not None:
+            if not ctx.backend_lease.matches(self._scheduler.runner):
+                raise RuntimeError(
+                    "Attention backend or graph buffer changed during swap"
+                )
+
         if plan.level == Level.MODEL_FORWARD and route == "reuse":
             if self._graph_state is None or graph_command is None:
                 raise RuntimeError("Graph reuse requires initialized RankGraphState")
@@ -1149,6 +1190,8 @@ class RankUpdater:
                 triton_pins=ctx.pre_swap_triton_pins,
                 kernel_builds=ctx.previous_real_builds,
             )
+            if ctx.backend_lease is not None:
+                act.backend_leases[graph_command.receipt_id] = ctx.backend_lease
             if hasattr(self._scheduler, "current_graph_epoch"):
                 self._scheduler.current_graph_epoch = act.epoch
             self._scheduler.verify_model_signature(ctx.baseline_sig)
@@ -3203,6 +3246,11 @@ class LiveUpdateManager:
                 if Stage.GRAPHS in fn.stages
                 and (fn.function == FORWARD or return_candidate(fn.function))
             }
+            if Stage.BACKENDS in plan.rerun:
+                from sglang.srt.live_update.backend_reuse import equivalent_factory
+
+                if equivalent_factory(plan, old_files, files):
+                    paths.update(files)
             t_dec = time.monotonic()
             d_ok, d_replies, d_err = self._call_rank_quorum(
                 expected_ranks=expected_ranks,
@@ -3672,10 +3720,19 @@ class LiveUpdateManager:
         cur_gen = expected_ranks[0][2]
         q_replies = self._last_quiesce_replies
 
+        backend_undo = Stage.BACKENDS not in rb_plan.rerun
+        if (
+            not backend_undo
+            and entry.graph_route == "reuse"
+            and entry.graph_action == "keep"
+        ):
+            from sglang.srt.live_update.backend_reuse import equivalent_factory
+
+            backend_undo = equivalent_factory(rb_plan, old_files, files)
         can_undo = (
             bool(entry.graph_receipt_id)
             and entry.graph_generation == cur_gen
-            and Stage.BACKENDS not in rb_plan.rerun
+            and backend_undo
             and bool(q_replies)
             and all(
                 r.graph_cohort_id == entry.new_cohort_id

@@ -549,6 +549,69 @@ class TestCudaGraphIntegration(CustomTestCase):
             self.assertNotIn("init_graphs", s0.events)
             self.assertNotIn("init_graphs", s1.events)
 
+    def test_backend_keep_requires_every_lease_and_retires_on_undo(self) -> None:
+        from sglang.srt.live_update import backend_reuse
+
+        def vote(plan, swaps):
+            return (
+                GraphAction.RECAPTURE
+                if Stage.BACKENDS in plan.rerun
+                else GraphAction.KEEP
+            )
+
+        def planner(**kwargs):
+            return msgspec.structs.replace(
+                _mf_planner(**kwargs), rerun=(Stage.BACKENDS, Stage.GRAPHS)
+            )
+
+        # Isolate the wire protocol from the source and tensor checks tested
+        # separately in test_backend_reuse. A missing source payload must fail.
+        def equivalent(plan, old, new):
+            return bool(old and new and old.keys() == new.keys() == {"srt/mod.py"})
+
+        for missing in (False, True):
+            with (
+                self.subTest(missing=missing),
+                tempfile.TemporaryDirectory() as tmp,
+                patch.object(backend_reuse, "equivalent_factory", equivalent),
+                patch.object(
+                    backend_reuse.BackendLease, "capture", lambda runner: runner
+                ),
+            ):
+                mgr, tree, sup, schedulers, states, _, _ = self._make_env(
+                    tmp, ctrl0={"next_action": vote}, ctrl1={"next_action": vote}
+                )
+                mgr._plan_fn = planner
+                for i, (scheduler, state) in enumerate(zip(schedulers, states)):
+                    scheduler.runner = (
+                        None
+                        if i and missing
+                        else types.SimpleNamespace(matches=lambda x: True)
+                    )
+                    state.active.graph_step.updater = types.SimpleNamespace(
+                        registry=types.SimpleNamespace(entries=lambda: [object()])
+                    )
+                base = tree.digest()
+                result = mgr.commit(
+                    base_digest=base,
+                    files={"srt/mod.py": "def fwd(x):\n    return x + 2\n"},
+                )
+                self.assertTrue(result.success, result.message)
+                self.assertEqual(
+                    result.graph_action, "recapture" if missing else "keep"
+                )
+                for scheduler, state in zip(schedulers, states):
+                    self.assertEqual("init_graphs" in scheduler.events, missing)
+                    self.assertEqual(len(state.active.backend_leases), int(not missing))
+                if not missing:
+                    undo = mgr.rollback()
+                    self.assertTrue(undo.success, undo.message)
+                    self.assertEqual(undo.graph_action, "undo")
+                    self.assertEqual(undo.tree_digest, base)
+                    for state in states:
+                        self.assertFalse(state.active.backend_leases)
+                self.assertFalse(sup.restarts)
+
     def test_single_rank_recapture_vote_forces_unanimous_recapture(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             mgr, tree, _, (s0, s1), (gs0, gs1), _, _ = self._make_env(

@@ -108,6 +108,7 @@ class GraphCohort:
     model_signature: bytes = b""
     receipt_triton_pins: dict[str, list[Any]] = field(default_factory=dict)
     receipt_build_pins: dict[str, tuple[KernelBuild, ...]] = field(default_factory=dict)
+    backend_leases: dict[str, Any] = field(default_factory=dict, repr=False)
 
     def can_undo(self, receipt_id: str, expected_epoch: str) -> bool:
         if not receipt_id or self.state != "ACTIVE":
@@ -135,6 +136,7 @@ class GraphCohort:
         for rid in receipt_ids:
             self.receipt_triton_pins.pop(rid, None)
             self.receipt_build_pins.pop(rid, None)
+            self.backend_leases.pop(rid, None)
 
 
 class RankGraphState:
@@ -399,6 +401,7 @@ class RankGraphState:
         cohort.receipt_ids.clear()
         cohort.receipt_triton_pins.clear()
         cohort.receipt_build_pins.clear()
+        cohort.backend_leases.clear()
         self.retiring.append(cohort)
 
     def prune_retiring(self) -> None:

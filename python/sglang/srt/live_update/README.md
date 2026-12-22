@@ -148,6 +148,19 @@ separate these costs from graph validation and installation. The overall
   the first allocating operation to a method without such a captured region
   requires a full capture. Unrecognized bytecode, missing sites, branching,
   unsupported launches or a failed canary also require recapture.
+- **Consecutive allocations:** for `a = x.neg(); b = a.abs(); y = b.neg();
+  return y`, each next receiver closes the preceding region. Capture identifies
+  the links by distance from the return. One update can change the first and
+  last chains, including their in-place operations, without changing `b`.
+  All links must keep the same input and output names and their recorded
+  invocation counts. Adjacent buffers must match and node sets must be
+  disjoint. A new allocation boundary requires a new capture.
+- **Multiple methods per file:** the mapper groups eligible forward methods
+  by source path and checks the rest of the module, including signatures,
+  before matching their bodies independently. For example, a return slot in
+  attention and a prepared FFN activation in the decoder can change together.
+  A single uncovered edit invalidates the group. Existing restrictions on
+  mixing different swap types still apply.
 - **Inside a forward, with two tensor inputs:** given consecutive top-level
   statements `gate = x.sigmoid(); mid = gate.mul(x); y = mid.neg()`, the
   middle computation can change to `mid = gate.add(x); mid.tanh_()`.
@@ -175,6 +188,15 @@ separate these costs from graph validation and installation. The overall
   serialized. Additional op swaps, independent topology edits, private
   dispatch switches, and schedule-only regions require a separate update
   or full recapture.
+- **Retaining an existing CUDA attention backend:** a standalone edit of
+  `build_attention_backends` can use `keep` when the factory is unchanged
+  after normalizing unused local literals and simple string guards on the
+  current CUDA device. Each rank must already have a supported non-draft
+  FlashAttention decode backend. The receipt pins that backend, its runner,
+  pools and decode metadata. Swap and undo verify the same owners, addresses
+  and layouts. This does not migrate buffers or replace an implementation.
+  Changed dispatch, workspace allocation, unknown calls or a missing proof
+  require recapture. A stale lease during a transaction aborts the swap.
 
 When edits are combined, all affected code must be covered on every rank.
 Inspect `graph_action` and `seconds` in the reply: `patch` or `reinstantiate`
