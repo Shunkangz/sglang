@@ -64,6 +64,7 @@ from sglang.srt.runtime_context import (
     spawn_world_rank,
 )
 
+from .fp8_layout import export_glm_fp8
 from .protocol import (
     PROTOCOL_VERSION,
     ProtocolVersionError,
@@ -526,6 +527,7 @@ class WeightCacheDaemon:
             for name, buf in self.model.named_buffers()
             if name not in state_dict_names
         )
+        fp8_layouts = export_glm_fp8(self.model, state_tensors)
         non_persistent_count = len(state_tensors) - len(state_dict_names)
 
         if self.transport_name == VMM_FD_BACKEND:
@@ -541,6 +543,8 @@ class WeightCacheDaemon:
             _ROPE_DICT.clear()
             gc.collect()
         self.state_entries = self.transport_backend.prepare_export(state_tensors)
+        for name, layout in fp8_layouts.items():
+            self.state_entries[name]["fp8_layout"] = layout.kind
         if preserve_aiter_shuffle:
             for name, entry in self.state_entries.items():
                 if param_flags.get(name):

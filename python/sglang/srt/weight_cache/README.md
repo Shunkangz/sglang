@@ -4,6 +4,21 @@ This package provides SGLang's unified weight snapshot loading interface (`#5094
 
 A **snapshot** captures the already post-processed state of one rank after raw checkpoint loading and quantization `process_weights_after_loading()`. A snapshot reader constructs the model skeleton on `meta` (`_build_skeleton()`), attaches the owner's storages without re-running weight loading or post-processing, and verifies the result.
 
+## GLM DSA block-FP8 daemon
+
+For GLM DSA linears using DeepGEMM with 128×128 blocks, the daemon exports
+packed UE8M0 scales and the original absorbed BF16 MLA projections. The
+client independently derives the expected shape, dtype and strides from its
+own rank-local model. It restores `format_ue8m0` and recomputes small-M
+dispatch eligibility after mapping. It also rebinds the TopK routing bias to
+the mapped gate parameter, replacing the reference to the meta skeleton.
+For FP8 MoE layers that own their runner,
+the client restores the dispatcher configuration and builds any FlashInfer
+TRT-LLM activation constants on the mapped weight's device. This does not
+repack or requantize shared weights.
+Both sides must support these layout tags; restart an older daemon before
+connecting an updated client. Other tensors retain the regular IPC checks.
+
 ## Core Load-Diff Pipeline (Part D1)
 
 `load_diff` drives snapshot export on the owner and zero-post-processing installation on the reader using a single generic model walk (`load_diff.format.walk_model`) with no per-model code:

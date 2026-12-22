@@ -3369,6 +3369,17 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
                 align_fp8_moe_weights_for_flashinfer_trtllm(layer)
 
+        if get_moe_runner_backend().is_hpc_ops():
+            self._prepare_hpc_ops_weights(layer)
+
+        self.initialize_runner_metadata(layer)
+
+    def initialize_runner_metadata(self, layer: Module) -> None:
+        """Initialize process-local state after a disk load or a zero-copy bind.
+
+        Do not repack or otherwise write the weights here: the IPC client
+        shares the daemon's already processed storage.
+        """
         # The runner backend is global, so it is also true for a borrowed delegate,
         # which has no moe_runner_config and whose kernel ignores these params.
         if (
@@ -3376,9 +3387,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             or get_moe_runner_backend().is_flashinfer_trtllm_routed()
         ) and self._owns_moe_runner:
             self._prepare_flashinfer_trtllm_activation_params(layer)
-
-        if get_moe_runner_backend().is_hpc_ops():
-            self._prepare_hpc_ops_weights(layer)
 
         if hasattr(layer, "dispatcher"):
             from sglang.srt.layers.moe.token_dispatcher.base import (

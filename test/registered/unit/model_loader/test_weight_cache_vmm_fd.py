@@ -451,6 +451,109 @@ class TestVmmExportAndImport(CustomTestCase):
             ipc_loader._LOADED_MODEL_TRANSPORTS.remove(backend)
             backend.close()
 
+    def test_glm_fp8_keeps_mla_views_and_packed_scales(self):
+        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+        from sglang.srt.layers.quantization import fp8
+        from sglang.srt.weight_cache import fp8_layout
+
+        def make_model(device):
+            root = torch.nn.Module()
+            root.fused_shared_experts_architecture = "GlmMoeDsaForCausalLM"
+            root.layer = torch.nn.Module()
+            attn = root.layer.self_attn = torch.nn.Module()
+            attn.qk_nope_head_dim = attn.v_head_dim = 128
+            attn.use_deep_gemm_bmm = False
+            attn.w_kc = attn.w_vc = None
+            proj = attn.kv_b_proj = torch.nn.Module()
+            proj.quant_method = SimpleNamespace(weight_block_size=[128, 128])
+            proj.weight = torch.nn.Parameter(
+                torch.zeros(512, 512, dtype=torch.float8_e4m3fn, device=device), False
+            )
+            if device == "meta":
+                scale = torch.empty(4, 4, device="meta", dtype=torch.float32)
+            else:
+                scale = torch.arange(512, dtype=torch.int32).view(1, 512).t()
+                attn.w_kc = torch.full((2, 512, 128), 3, dtype=torch.bfloat16).mT
+                attn.w_vc = torch.full((2, 128, 512), 5, dtype=torch.bfloat16).mT
+            proj.weight_scale_inv = torch.nn.Parameter(scale, False)
+            proj.weight_scale_inv.format_ue8m0 = device != "meta"
+            gate = root.layer.gate = torch.nn.Module()
+            gate.e_score_correction_bias = torch.nn.Parameter(
+                torch.tensor([0.5, -0.25], device=device), False
+            )
+            root.layer.topk = SimpleNamespace(
+                topk_config=SimpleNamespace(
+                    correction_bias=gate.e_score_correction_bias
+                )
+            )
+            root.layer.correction_bias = gate.e_score_correction_bias.data
+            moe = root.layer.experts = torch.nn.Module()
+            moe.num_local_experts = 2
+            moe.w13_weight = torch.nn.Parameter(torch.ones(2, device=device), False)
+            moe.dispatcher = mock.Mock()
+            moe.w13_kernel = SimpleNamespace(DISPATCHER_QUANT_CONFIG={"fp8": True})
+            method = moe.quant_method = object.__new__(fp8.Fp8MoEMethod)
+            method._owns_moe_runner = True
+            method.moe_runner_config = SimpleNamespace(
+                gemm1_alpha=1.25,
+                gemm1_beta=None,
+                gemm1_clamp_limit=None,
+                swiglu_limit=7,
+            )
+            return root
+
+        backend = VmmFdTransportBackend(device=CPU, granularity=GRANULARITY)
+        daemon = _make_daemon(make_model(CPU), backend)
+        loader = ipc_loader.WeightCacheModelLoader(
+            load_config=LoadConfig(load_format=LoadFormat.IPC_CACHE)
+        )
+        loader._transport_backend = backend
+        with (
+            _host_vmm(),
+            mock.patch.object(fp8_layout, "_packed_linear", return_value=True),
+            mock.patch.object(fp8, "get_moe_runner_backend") as runner,
+            mock.patch.object(
+                fp8.Fp8MoEMethod, "process_weights_after_loading"
+            ) as repack,
+            mock.patch.object(
+                ipc_loader, "_initialize_model", return_value=make_model("meta")
+            ),
+            mock.patch(
+                "sglang.kernels.ops.gemm.fused_a_gemm.fp8_small_m_eligible",
+                return_value=False,
+            ),
+        ):
+            runner.return_value.is_flashinfer_trtllm.return_value = True
+            daemon._export_state()
+            model = loader._load_zero_copy_mode(
+                SimpleNamespace(dtype=torch.bfloat16), None, daemon.state_entries, None
+            )
+        try:
+            repack.assert_not_called()
+            bias = model.layer.gate.e_score_correction_bias
+            self.assertIs(model.layer.topk.topk_config.correction_bias, bias)
+            self.assertEqual(model.layer.correction_bias.data_ptr(), bias.data_ptr())
+            self.assertEqual(bias.tolist(), [0.5, -0.25])
+            moe = model.layer.experts
+            moe.dispatcher.set_quant_config.assert_called_once_with({"fp8": True})
+            self.assertEqual(moe.w13_weight.tolist(), [1, 1])
+            self.assertEqual(moe._flashinfer_trtllm_gemm1_alpha.tolist(), [1.25, 1.25])
+            self.assertIsNone(moe._flashinfer_trtllm_gemm1_beta)
+            self.assertEqual(moe._flashinfer_trtllm_gemm1_clamp_limit.tolist(), [7, 7])
+            attn = model.layer.self_attn
+            scale = attn.kv_b_proj.weight_scale_inv
+            self.assertTrue(scale.format_ue8m0)
+            self.assertFalse(attn.kv_b_proj.small_m_w8a16)
+            self.assertEqual(scale.stride(), (1, 512))
+            self.assertEqual(scale[511, 0].item(), 511)
+            self.assertEqual(attn.w_kc[0, 0, 0].item(), 3)
+            self.assertEqual(attn.w_vc[0, 0, 0].item(), 5)
+            self.assertNotIn("w_kc", attn._buffers)
+            self.assertNotIn("w_vc", attn._parameters)
+        finally:
+            ipc_loader._LOADED_MODEL_TRANSPORTS.remove(backend)
+            backend.close()
+
     def test_cached_buffer_owner_is_released_before_packing(self):
         from sglang.srt.layers.rotary_embedding import factory
 

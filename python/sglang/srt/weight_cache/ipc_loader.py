@@ -27,6 +27,7 @@ from sglang.srt.model_loader.loader import (
 from sglang.srt.platforms import current_platform
 
 from .config import build_load_spec, path_checkpoint_id
+from .fp8_layout import restore_glm_fp8, validate_glm_fp8
 from .protocol import (
     PROTOCOL_VERSION,
     check_ipc_quant_support,
@@ -412,6 +413,7 @@ class WeightCacheModelLoader(BaseModelLoader):
         }
         existing_buffers = {name: buf for name, buf in model.named_buffers()}
         existing_names = set(existing_params) | set(existing_buffers)
+        fp8_layouts = validate_glm_fp8(model, entries)
 
         imported_refs = []
         imported_count = 0
@@ -431,7 +433,17 @@ class WeightCacheModelLoader(BaseModelLoader):
             imported_tensor = self._transport_backend.import_tensor(entry)
             is_param = entry.get("is_param", True)
 
-            if name in existing_names:
+            if name in fp8_layouts:
+                layout = fp8_layouts[name]
+                layout.check(name, imported_tensor, is_param)
+                if not layout.is_scale:
+                    # Preserve the original, non-buffer MLA attributes.
+                    path, attr = name.rsplit(".", 1)
+                    setattr(model.get_submodule(path), attr, imported_tensor)
+                    imported_refs.append(imported_tensor)
+                    imported_count += 1
+                    continue
+            elif name in existing_names:
                 # Existing parameter/buffer — validate shape/dtype
                 if name in existing_params:
                     ref_param = existing_params[name]
@@ -509,6 +521,7 @@ class WeightCacheModelLoader(BaseModelLoader):
                 f"{'...' if len(still_on_meta_buffers) > 10 else ''}"
             )
 
+        restore_glm_fp8(model, fp8_layouts)
         map_elapsed = time.perf_counter() - map_tic
 
         # Keep the imported tensors referenced from the model. With torch_ipc
