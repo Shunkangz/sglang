@@ -123,6 +123,55 @@ class TestOperatorDiscovery(CustomTestCase):
         with self.assertRaisesRegex(GraphUpdateRefused, "ambiguous"):
             mapping.map_triton_source(jit.fn, [self.entry])
 
+    def test_probe_is_not_a_live_source_call(self):
+        # The recorder attributes calls by package-relative filename and
+        # qualified name. A canary must not look like an eager invocation.
+        self.module.__file__ = "/pkg/example.py"
+        original = self.module.a.__code__
+        with patch.object(discovery, "prepare_operator") as probe:
+            _, activate, restore = self.discovered.prepare(
+                self.plan, NEW, self.registry
+            )
+        reference = probe.call_args.kwargs["region_reference"]
+        self.assertFalse(reference.__code__.co_filename.startswith("/pkg/"))
+        self.assertEqual(reference(torch.tensor(2.0)).item(), -2.0)
+        self.assertIs(self.module.a.__code__, original)
+        activate()
+        try:
+            live = self.module.a.__code__
+            self.assertEqual(live.co_filename, self.module.__file__)
+            self.assertEqual(live.co_qualname, "a")
+            self.assertIsNot(live, reference.__code__)
+            self.assertEqual(self.module.a(torch.tensor(2.0)).item(), -2.0)
+        finally:
+            restore()
+        self.assertIs(self.module.a.__code__, original)
+
+    def test_validate_all_layouts_before_first_probe(self):
+        plan = Plan(
+            level=self.plan.level,
+            rerun=self.plan.rerun,
+            functions=tuple(
+                FunctionPlan(
+                    function=op.key, level=self.plan.level, stages={Stage.GRAPHS: ()}
+                )
+                for op in self.discovered.operators
+            ),
+        )
+        calls = {
+            "example.py::a": (SimpleNamespace(launches=(1, 2), layout=(1, 1)),),
+            "example.py::b": (SimpleNamespace(launches=(3,), layout=(1, 2)),),
+        }
+        with (
+            patch.object(discovery, "map_operators", return_value=calls),
+            patch.object(discovery, "prepare_operator") as probe,
+            self.assertRaisesRegex(GraphUpdateRefused, "layout"),
+        ):
+            self.discovered.prepare(
+                plan, NEW.replace("x.mul(y)", "x.add(y)"), self.registry
+            )
+        probe.assert_not_called()
+
     def test_refuse_before_probe(self):
         for text in (
             SRC,

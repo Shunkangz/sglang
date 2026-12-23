@@ -97,6 +97,41 @@ class _RegionEdit:
     old_count: int
     chain: Pointwise
 
+    def probe_reference(self) -> FunctionType:
+        # A scheduler-side canary is not a serving call. Only the private
+        # copy gets a synthetic filename; publish the original target code.
+        code = self.target.replace(co_filename="<live_update.pointwise_probe>")
+        return FunctionType(code, {"__builtins__": {}})
+
+
+def _pointwise_edits(selected, old, new, filename) -> list[_RegionEdit]:
+    """Prove full source coverage before running any candidate on scratch data."""
+    before, original, baseline = _parse(old, filename)
+    after, updated, target = _parse(new, filename)
+    edits = []
+    for op in selected:
+        name = op.fn.__qualname__
+        if (
+            name not in target
+            or op != Operator.from_function(op.fn, plain_tensors=True)
+            or op.fn.__code__ != baseline.get(name)
+            or not (previous := expression(original[name]))
+            or not (chain := expression(updated[name]))
+            or ast.dump(original[name]) == ast.dump(updated[name])
+        ):
+            raise GraphUpdateRefused(f"{op.key}: unsupported or stale edit")
+        edits.append(
+            _RegionEdit(
+                op, name, op.fn.__code__, target[name], len(previous.steps), chain
+            )
+        )
+        updated[name].body = original[name].body
+    # Restoring only the accepted bodies must leave the entire module
+    # unchanged, including signatures, defaults, and unselected helpers.
+    if ast.dump(before) != ast.dump(after):
+        raise GraphUpdateRefused("uncovered module or signature edit")
+    return edits
+
 
 def _publish_generation(entries, selected, activate, restore):
     """Advance only the verified cohort; other graphs can share its capture dict."""
@@ -236,31 +271,7 @@ class DiscoveredModule:
         if loaded is not None and loaded is not self.module:
             raise GraphUpdateRefused("reloaded operator module")
         filename = namespace.get("__file__") or "<module>"
-        before, original, baseline = _parse(self.source, filename)
-        after, updated, target = _parse(new, filename)
-        edits = []
-        for op in selected:
-            name = op.fn.__qualname__
-            if (
-                name not in updated
-                or name not in target
-                or name not in original
-                or op != Operator.from_function(op.fn, plain_tensors=True)
-                or op.fn.__code__ != baseline.get(name)
-                or not (previous := expression(original[name]))
-                or not (chain := expression(updated[name]))
-                or ast.dump(original[name]) == ast.dump(updated[name])
-            ):
-                raise GraphUpdateRefused(f"{op.key}: unsupported or stale edit")
-            edits.append(
-                _RegionEdit(
-                    op, name, op.fn.__code__, target[name], len(previous.steps), chain
-                )
-            )
-            updated[name].body = original[name].body
-        # Check the whole module, including signatures, defaults and helpers.
-        if ast.dump(before) != ast.dump(after):
-            raise GraphUpdateRefused("uncovered module or signature edit")
+        edits = _pointwise_edits(selected, self.source, new, filename)
 
         def check(reverse=False):
             if sys.modules.get(module_name) is not loaded:
@@ -276,17 +287,19 @@ class DiscoveredModule:
                     raise GraphUpdateRefused(f"{edit.name}: changed operator binding")
 
         check()
-        prepared = {}
         for edit in edits:
-            op = edit.op
-            for call in mapping[op.key]:
+            for call in mapping[edit.op.key]:
                 if len(call.launches) != edit.old_count or len(set(call.layout)) != 1:
                     raise GraphUpdateRefused("unexpected pointwise launches or layout")
-            # The only executable body is a checked expression over local args.
-            reference = FunctionType(edit.target, {"__builtins__": {}})
-            prepared[op.key] = prepare_operator(
-                op, edit.chain.launch, entries, region_reference=reference
+        prepared = {
+            edit.op.key: prepare_operator(
+                edit.op,
+                edit.chain.launch,
+                entries,
+                region_reference=edit.probe_reference(),
             )
+            for edit in edits
+        }
 
         def switch(*, reverse):
             check(reverse)

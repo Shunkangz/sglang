@@ -48,9 +48,23 @@ NEXT = NEW.replace("return x.neg()", "gate = x.sigmoid()\n    return gate * x").
 
 
 def run(cycles):
+    if cycles < 1:
+        raise ValueError("--cycles must be positive")
     module = ModuleType("sglang.srt.layers.p1_example")
+    module.__file__ = "/pkg/sglang/srt/layers/p1_example.py"
+    exec(compile(OLD, module.__file__, "exec", dont_inherit=True), vars(module))
+    captures = []
     sys.modules[module.__name__] = module
-    exec(compile(OLD, "example.py", "exec", dont_inherit=True), vars(module))
+    try:
+        _exercise(module, captures, cycles)
+    finally:
+        del sys.modules[module.__name__]
+        for graph, *_ in captures:
+            graph.reset()
+        get_registry().entries()
+
+
+def _exercise(module, captures, cycles):
     alias = module.first
     discovered = DiscoveredModule.scan(module, OLD)
     assert len(discovered.operators) == 2
@@ -72,21 +86,23 @@ def run(cycles):
             out = module.second(alias(x), y)
         return graph, x, y, out
 
-    captures = []
     for rows in (1, 8, 32):
         x = torch.randn(rows, 1024, device="cuda", dtype=torch.float16)
         y = torch.randn_like(x)
         module.second(alias(x), y)
         captures.append(capture(x, y))
 
-    def check(active):
+    def check(version):
         for graph, x, y, out in captures:
             x.uniform_(-1, 1)
             y.uniform_(-1, 1)
-            if active == 2:
-                expected = (x.sigmoid() * x + y) * 0.5
+            if version == OLD:
+                expected = x.abs() + y
+            elif version == NEW:
+                expected = (-x - y).abs()
             else:
-                expected = (-x - y).abs() if active else x.abs() + y
+                assert version == NEXT
+                expected = (x.sigmoid() * x + y) * 0.5
             out.fill_(float("nan"))
             graph.replay()
             assert torch.equal(out, expected)
@@ -114,28 +130,28 @@ def run(cycles):
             else:
                 raise AssertionError("missing peer compensation")
         assert not step.pending
-        check(False)
+        check(OLD)
         print("VERIFIED source compensation rank", rank.rank_id(), flush=True)
 
     a = update(OLD, NEW)
     assert a is not None, step.graph_plan.reasons
-    check(True)
+    check(NEW)
     b = update(NEW, NEXT)
     assert b is not None, step.graph_plan.reasons
-    check(2)
+    check(NEXT)
     step.undo(expected=b)
-    check(True)
+    check(NEW)
     step.undo(expected=a)
-    check(False)
+    check(OLD)
     assert update(OLD, NEW + "uncovered = 1\n") is None
     assert not step.pending
-    check(False)
+    check(OLD)
     print(
         "VERIFIED source 2 generations + double undo + refusal",
         rank.rank_id(),
         flush=True,
     )
-    memory = []
+    baseline = None
     for i in range(cycles):
         mapping = map_operators(discovered.operators, registry.entries())
         assert [len(calls) for calls in mapping.values()] == [3, 3]
@@ -144,26 +160,20 @@ def run(cycles):
         assert tx.decision.action is GraphAction.REINSTANTIATE, tx.decision.reasons
         receipt = tx.commit()
         try:
-            check(True)
+            check(NEW)
         finally:
             if i % 2:
                 step.undo(expected=receipt)
             else:
                 tx.rollback()
-        check(False)
+        check(OLD)
         assert not step.pending
-        memory.append(torch.cuda.memory_allocated())
-    for graph, *_ in captures:
-        graph.reset()
-    registry.entries()
-    del sys.modules[module.__name__]
-    assert memory[-1] <= memory[0]
-    print(
-        "VERIFIED automatic regions",
-        cycles,
-        "cycles, allocated_delta",
-        memory[-1] - memory[0],
-    )
+        allocated = torch.cuda.memory_allocated()
+        if baseline is None:
+            baseline = allocated
+    delta = allocated - baseline
+    assert delta <= 0, f"live allocations grew by {delta} bytes"
+    print("VERIFIED automatic regions", cycles, "cycles, allocated_delta", delta)
 
 
 if __name__ == "__main__":
