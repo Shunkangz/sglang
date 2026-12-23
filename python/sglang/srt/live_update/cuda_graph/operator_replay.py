@@ -14,7 +14,11 @@ from sglang.srt.live_update.cuda_graph import driver
 from sglang.srt.live_update.cuda_graph.capture import _require_local, _same_bytes
 from sglang.srt.live_update.cuda_graph.local_mapping import LocalMapping
 from sglang.srt.live_update.cuda_graph.op_swap import verify_stage_swap
-from sglang.srt.live_update.cuda_graph.operators import Operator, dense_layout
+from sglang.srt.live_update.cuda_graph.operators import (
+    Operator,
+    TensorRegion,
+    dense_layout,
+)
 from sglang.srt.live_update.cuda_graph.recording import TensorMeta
 from sglang.srt.live_update.cuda_graph.region_swap import verify_region_swap
 from sglang.srt.live_update.cuda_graph.registry import stage_inventory
@@ -162,9 +166,9 @@ def _run_stage(fn, args, output, poison):
     return dst
 
 
-def _unique_sites(op, entries):
-    unique = {}
-    count = 0
+def observed_sites(op, entries):
+    """Require the same live launcher generation even on graphs with zero calls."""
+    found = False
     for entry in entries:
         observed = entry.observed_operators.get(op.key)
         if (
@@ -172,9 +176,23 @@ def _unique_sites(op, entries):
             or observed[0] is not op.fn
             or observed[1] is not op.fn.__code__
             or observed[2] != op.output
+            or (op.plain_tensors and observed[3:4] != (True,))
+            or (len(observed) == 5) != isinstance(op, TensorRegion)
             or op.key in entry.record_errors
         ):
-            raise GraphUpdateRefused(f"incomplete observation: {op.key}")
+            reason = entry.record_errors.get(op.key) if observed else None
+            raise GraphUpdateRefused(
+                f"incomplete observation: {op.key}" + (f": {reason}" if reason else "")
+            )
+        if isinstance(op, TensorRegion):
+            try:
+                live = op.bindings()
+                if live.keys() != observed[4].keys() or any(
+                    live[k] is not v for k, v in observed[4].items()
+                ):
+                    raise GraphUpdateRefused(f"changed closure: {op.key}")
+            except ValueError as exc:
+                raise GraphUpdateRefused(f"missing closure: {op.key}") from exc
         for site in entry.sites:
             if site.op != op.key:
                 continue
@@ -183,11 +201,21 @@ def _unique_sites(op, entries):
                 {"out"} if region else set()
             ):
                 raise GraphUpdateRefused("operator boundary changed")
-            key = dense_layout((*site.args, *site.kwargs.get("out", ())), op.output)
-            unique.setdefault(key, site.args)
-            count += 1
-    if not count:
+            found = True
+            yield entry, site
+    if not found:
         raise GraphUpdateRefused(f"no captured sites: {op.key}")
+
+
+def _unique_sites(op, entries):
+    if isinstance(op, TensorRegion):
+        raise GraphUpdateRefused("tensor regions require provider samples")
+    unique = {}
+    count = 0
+    for _, site in observed_sites(op, entries):
+        key = dense_layout((*site.args, *site.kwargs.get("out", ())), op.output)
+        unique.setdefault(key, site.args)
+        count += 1
     return count, unique.values()
 
 
@@ -199,12 +227,14 @@ def prepare_operator(
     kernel_paths=(),
     tolerance=None,
     equivalent=False,
+    region_reference=None,
 ):
     """Return a verified local swap and launcher, or refuse the whole edit.
 
     A stage's new eager output defines the new semantics. For a returned
-    tensor region, candidate(*args, out=(dst,)) must implement the original
-    math without allocating intermediates. Neither may have hidden state.
+    tensor region, candidate(*args, out=(dst,)) must implement the reference
+    (by default the original math) without allocating intermediates. Only a
+    trusted provider may supply a new eager reference for a semantic edit.
     """
     _require_local(_LOCAL, op.key, op.fn, candidate)
     entries = tuple(entries)
@@ -226,18 +256,20 @@ def prepare_operator(
     driver.forget_functions()
     with torch.no_grad(), observe_launches(pin):
         if op.output is None:
+            reference = op.fn if region_reference is None else region_reference
+            _require_local(_LOCAL, reference)
             samples = []
             for layout in layouts:
                 for seed in (17, 73):
                     args = _scratch(layout, seed)
-                    old = op.fn(*args)
+                    old = reference(*args)
                     if not isinstance(old, torch.Tensor):
                         raise GraphUpdateRefused("expected tensor reference")
                     candidate(*(a.clone() for a in args), out=(torch.empty_like(old),))
                     samples.append(args)
             swap = verify_region_swap(
                 RegionSwap(region=op.key, **common),
-                op.fn,
+                reference,
                 candidate,
                 samples,
                 output_tolerances={0: tolerance} if tolerance is not None else None,
@@ -247,6 +279,8 @@ def prepare_operator(
                     f"region verification failed: {swap.mismatches}"
                 )
         else:
+            if region_reference is not None:
+                raise GraphUpdateRefused("region reference on a stage")
             if tolerance is not None:
                 raise GraphUpdateRefused("stage canaries must be exact")
             pairs = []

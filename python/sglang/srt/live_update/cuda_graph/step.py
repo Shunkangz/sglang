@@ -192,6 +192,8 @@ class GraphStep:
         self._global_refs_fn = global_refs_fn
         self._global_unpatchable_fn = global_unpatchable_fn
         self.graph_plan: Optional[GraphPlan] = None
+        self._backend_reuse = None
+        self._backend_replacements = {}
         self.rollback_error: Optional[str] = None
         self._receipts: list[GraphReceipt] = []
         self._restore_bindings: dict[int, Callable[[], None]] = {}
@@ -210,6 +212,7 @@ class GraphStep:
         verified_unused_modules: Sequence[int] = (),
     ) -> GraphPlan:
         """This rank's graph action for ``plan``, before anything changes."""
+        self._backend_reuse = None
         self.graph_plan = self.updater.plan(
             plan=plan,
             swaps=swaps,
@@ -218,11 +221,39 @@ class GraphStep:
         )
         return self.graph_plan
 
+    def decide_backend(
+        self, *, plan: Plan, runner, old=None, new=None, replace_instance: bool = False
+    ) -> GraphPlan:
+        """Opt-in for a single active CUDA runner. Other ranks still vote.
+
+        Use replace_instance=True with backend_reuse.REFRESH for a fresh
+        same-dispatch instance. For source edits the coordinator must install
+        the target factory before rebuild and restore it before undo.
+        """
+        from sglang.srt.live_update.backend_reuse import (
+            BackendReplacement,
+            BackendReuse,
+        )
+
+        self._backend_reuse = None
+        if self.rollback_error:
+            return self.decide(plan=plan)
+        kind = BackendReplacement if replace_instance else BackendReuse
+        self.graph_plan = None
+        proof = kind.prepare(runner, plan, old, new)
+        if proof is None:
+            return self.decide(plan=plan)
+        decision = self.decide(plan=msgspec.structs.replace(plan, rerun=()))
+        if decision.action is GraphAction.KEEP:
+            self._backend_reuse = (plan, proof)
+        return decision
+
     def agree(self, plans: Sequence[GraphPlan]) -> GraphPlan:
         """Adopt a recapture from already collected votes; keep all other local actions."""
         if not self.graph_plan.release_graphs:
             for plan in plans:
                 if plan.release_graphs:
+                    self._backend_reuse = None
                     self.graph_plan = GraphPlan(
                         action=GraphAction.RECAPTURE,
                         reasons=("another rank recaptures", *plan.reasons),
@@ -234,6 +265,11 @@ class GraphStep:
         """The stages stages.rebuild re-runs: GRAPHS only when the graphs were released."""
         if self.graph_plan.release_graphs:
             return plan.rerun
+        if self._backend_reuse is not None:
+            original, _ = self._backend_reuse
+            if original is not plan:
+                raise GraphUpdateRefused("stale backend decision")
+            return ()
         return tuple(s for s in plan.rerun if s is not Stage.GRAPHS)
 
     def rebuild(
@@ -246,21 +282,45 @@ class GraphStep:
     ) -> GraphReceipt:
         """Optionally compare every affected graph with eager before accepting the transaction."""
         previous = tuple(previous_builds)
+        proof = self._backend_reuse[1] if self._backend_reuse else None
+        if self._backend_reuse and proof is None:
+            raise GraphUpdateRefused("backend decision already applied")
         try:
+            if proof is not None and (
+                self.rollback_error
+                or self.graph_plan is None
+                or self.graph_plan.action is not GraphAction.KEEP
+            ):
+                raise GraphUpdateRefused("stale backend decision")
             receipt = self.updater.apply(
                 self.graph_plan, op_impls=op_impls, replay_checks=replay_checks
             )
-        except GraphDispatchRefused as exc:
+            receipt.previous_builds = previous
+            if proof is not None:
+                # KEEP never mutates graphs. Get its receipt before publishing.
+                proof.activate()
+        except Exception as exc:
+            if proof is None and not isinstance(exc, GraphDispatchRefused):
+                raise
+            self._backend_reuse = None
             # Never enter a collective from a single rank. The caller must
             # undo successful peers and agree again before releasing graphs.
             self.graph_plan = GraphPlan(
                 action=GraphAction.RECAPTURE, reasons=(str(exc),)
             )
             raise
-        receipt.previous_builds = previous
         if scheduler is not None and self.graph_plan.action is not GraphAction.KEEP:
             scheduler.invalidate_cuda_graph_archive()
         self._receipts.append(receipt)
+        if proof is not None:
+            from sglang.srt.live_update.backend_reuse import BackendReplacement
+
+            if isinstance(proof, BackendReplacement):
+                # _keep would pin the old instance even after retirement.
+                self._backend_replacements[id(receipt)] = proof
+            else:
+                self._restore_bindings[id(receipt)] = proof.restore
+            self._backend_reuse = (self._backend_reuse[0], None)
         return receipt
 
     def commit_prepared(
@@ -311,6 +371,11 @@ class GraphStep:
             raise GraphUpdateRefused("operator undo is not at the top of the stack")
         receipt = self._receipts[-1]
         self.updater.undo(receipt)
+        backend = self._backend_replacements.get(id(receipt))
+        if backend is not None:
+            # Keep both generations pinned on failed compensation.
+            self._restore(backend.restore)
+            del self._backend_replacements[id(receipt)]
         self._receipts.pop()
         restore = self._restore_bindings.pop(id(receipt), None)
         if restore is not None:
@@ -329,7 +394,14 @@ class GraphStep:
         _check_limit("keep", keep)
         n = max(len(self._receipts) - keep, 0)
         for receipt in self._receipts[:n]:
+            backend = self._backend_replacements.get(id(receipt))
+            if backend is not None:
+                if self.rollback_error:
+                    raise GraphRollbackError(self.rollback_error)
+                self._restore(backend.verify_release)
+        for receipt in self._receipts[:n]:
             self.updater.retire(receipt)
+            self._backend_replacements.pop(id(receipt), None)
             self._restore_bindings.pop(id(receipt), None)
         del self._receipts[:n]
         return n

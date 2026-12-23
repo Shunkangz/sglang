@@ -10,7 +10,7 @@ the lighter work in place:
                     configuration; edit the template copies and push each into its executable
     REINSTANTIATE   nodes or edges change (a PDL edge made a full dependency, a node added): edit a clone of each
                     template, instantiate it, and install the executable under SGLang's graph object
-    RECAPTURE       a changed Python function ran while graphs were captured, backends are rebuilt, or the
+    RECAPTURE       an edit lacks complete coverage, a backend changes graph-bound state, or the
                     templates cannot be trusted: release and capture again (stages.rebuild)
 
 Modules:
@@ -75,6 +75,29 @@ Where it meets SGLang:
   ``cuda_jit/{spec_id}/run``, and pass the original CUmodules to ``build_route_warp_swaps``.
   A refused or incomplete mapping requires recapture of the transaction, never a partial swap.
 - Any graph change marks a saved graph archive stale (``RankScheduler.invalidate_cuda_graph_archive``, Part 2.4).
+
+Automatic boundaries and trusted providers:
+
+- On Python 3.12+, outer ``registered`` captures observe eligible loaded SGLang launchers.
+  Discovery does not import the edited module. ``operator_mapping.map_operators`` resolves the
+  observed generation to rank-local template nodes and exact launches, not kernel names.
+  For Triton, ``operator_mapping.map_triton_source(kernel.fn, entries)`` also resolves
+  specializations directly from their compiled owners, without guessing a grid from Python.
+  At an idle barrier, call ``source_update.apply_changes(step, plan, changes, gather=...)`` on
+  every participating rank for checked pointwise, forward or MoE dispatch edits. It owns both
+  eager activation and graph publication. A None result requires the normal recapture path.
+  See ``bench_operator_discovery.py`` for compensation and consecutive generations.
+- A trusted provider may instead enroll ``TensorRegion.bind(key, fn)`` in ``registry.scope``
+  before capture. Calls to the original function record tensor boundaries without decorators.
+  Non-tensor bindings must be immutable for the generation. The provider still supplies the
+  reference, out launcher and legal input domain (``quantized.prepare_observed_domain``);
+  index ranges, routing, locality and side effects cannot be inferred from a graph.
+- ``jit_provider.JITProvider.prepare`` selects a precompiled dense launcher per layout.
+  Use a new revision when inputs to compilation change. Pass the prepared result to
+  ``OperatorTransaction`` and retain the GraphStep across replay, rollback and retirement.
+- ``GraphStep.decide_backend(..., replace_instance=True)`` prepares a detached instance
+  for a compatible FlashAttention refresh, not an arbitrary backend transition. Only
+  publish after the normal rank vote. Changed KV storage or metadata requires recapture.
 
 Replacing a static region (e.g. two ReLUs followed by RoPE):
 

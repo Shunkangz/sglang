@@ -287,7 +287,9 @@ class GraphRegistry:
 
         self._observe_link(region_name(key), method, count, fn, arg, return_op(key))
 
-    def _observe_link(self, name, method, count, fn, arg, slot=None):
+    def _observe_link(
+        self, name, method, count, fn, arg, slot=None, *, extra=(), evidence=None
+    ):
         if (
             self._suspended
             or _GLOBAL_SUSPENDED
@@ -299,13 +301,17 @@ class GraphRegistry:
             return
         gid = int(graph)
         index = gid, slot or name
+        if evidence is not None:
+            # Bind the original expression to this capture, not a line number.
+            self._pending_returns.setdefault(gid, collections.Counter())[evidence] += 1
         if (
             self._record_depth
             or not self._supported_activation(arg)
+            or any(not self._supported_activation(x) for x in extra)
             or fn is not method
         ):
             self._pending_errors.setdefault(gid, {})[name] = (
-                "unsupported unary boundary"
+                "unsupported forward boundary"
             )
             return
         if not count:
@@ -323,7 +329,7 @@ class GraphRegistry:
         self._unary_starts[index] = (
             name,
             count,
-            (_freeze_value(arg),),
+            _freeze_value((arg, *extra)),
             {int(n) for n in driver.nodes(graph)},
         )
 
@@ -1063,7 +1069,13 @@ def registered(tag: str):
         def wrapper(*args, **kwargs):
             if not enabled():
                 return fn(*args, **kwargs)
-            with get_registry().scope(tag):
+            from sglang.srt.live_update.cuda_graph.operator_discovery import (
+                loaded_operators,
+            )
+
+            registry = get_registry()
+            operators = () if registry._tags else loaded_operators()
+            with registry.scope(tag, operators=operators):
                 return fn(*args, **kwargs)
 
         return wrapper

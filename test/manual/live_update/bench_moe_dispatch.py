@@ -33,6 +33,9 @@ os.environ["SGLANG_LIVE_UPDATE_CUDA_GRAPH"] = "1"
 
 from sglang.kernels.ops.moe import fused_moe_triton_kernels as moe  # noqa: E402
 from sglang.srt.live_update.cuda_graph import driver  # noqa: E402
+from sglang.srt.live_update.cuda_graph.operator_discovery import (  # noqa: E402
+    DiscoveredModule,
+)
 from sglang.srt.live_update.cuda_graph.operator_update import (  # noqa: E402
     OperatorTransaction,
 )
@@ -225,10 +228,17 @@ def exercise(path, base, automatic, *, evict=False):
     inputs = buffers()
     old = base.moe_sum_reduce_triton
     warm(old, inputs)
-    op = Operator(OP, old, output=1)
-    live = capture(
-        old, inputs, record=not automatic, operators=(op,) if automatic else ()
-    )
+    discovered = None
+    operators = ()
+    if automatic:
+        source = Path(base.__file__).read_text()
+        if base is moe:
+            discovered = DiscoveredModule.scan(base, source)
+            operators = discovered.operators
+        else:
+            # Synthetic controls are deliberately outside the serving namespace.
+            operators = (Operator(OP, old, output=1),)
+    live = capture(old, inputs, record=not automatic, operators=operators)
     before = launches(live, recorded=True)
     original = "preloaded" if case in CONTROLS else "baseline"
     check_dispatch(original, before, choices(base, original))
@@ -238,10 +248,14 @@ def exercise(path, base, automatic, *, evict=False):
     baseline = replay(live, inputs)
     step = GraphStep()
     if automatic:
-        source, target = Path(base.__file__).read_text(), path.read_text()
+        target = path.read_text()
         original_code = old.__code__
         transaction, verify_ms = timed(
-            lambda: OperatorTransaction.from_dispatch(step, base, PLAN, source, target)
+            lambda: (
+                OperatorTransaction.from_discovered(step, PLAN, discovered, target)
+                if discovered is not None
+                else OperatorTransaction.from_dispatch(step, base, PLAN, source, target)
+            )
         )
         prepared = transaction.prepared[OP]
         warm_ms = None  # included in verification
