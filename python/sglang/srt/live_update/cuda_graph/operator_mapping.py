@@ -25,12 +25,7 @@ class TritonLaunch:
 
 
 def map_triton_source(fn: FunctionType, entries) -> tuple[TritonLaunch, ...]:
-    """Resolve a Triton JITFunction's Python fn, across all its specializations.
-
-    This is a reverse index, not proof of locality, ABI or argument equivalence.
-    Check the entire cohort: a raw compiled launch can bypass JITFunction.run
-    and share the very same CUfunction on another graph.
-    """
+    """Index the entire cohort: raw launches may reuse a CUfunction on another graph."""
     if type(fn) is not FunctionType:
         raise GraphUpdateRefused("expected a Triton kernel definition")
     entries = tuple(entries)
@@ -86,11 +81,7 @@ class MappedCall:
 
 
 def map_operators(operators, entries) -> dict[str, tuple[MappedCall, ...]]:
-    """Index by observer identity, never by symbol, shape or node enumeration order.
-
-    Pass the complete registry.entries() at the idle barrier. A mapping is only
-    valid for this generation; recompute before publication after a peer vote.
-    """
+    """Index by observer identity. Recompute on the complete cohort before publication."""
     entries = tuple(entries)
     kernels = {}
     members = {}
@@ -105,6 +96,7 @@ def map_operators(operators, entries) -> dict[str, tuple[MappedCall, ...]]:
     for op in operators:
         if op.key in result:
             raise GraphUpdateRefused("duplicate source boundary")
+        tensor_region = isinstance(op, TensorRegion)
         calls = []
         for entry, site in observed_sites(op, entries):
             template = int(entry.template)
@@ -112,33 +104,28 @@ def map_operators(operators, entries) -> dict[str, tuple[MappedCall, ...]]:
                 kernels[template] = {
                     int(k.node): k for k in driver.kernel_nodes(entry.template)
                 }
-            if not site.nodes or (op.output is not None and len(site.nodes) != 1):
+            nodes = tuple(map(int, site.nodes))
+            if not nodes or (op.output is not None and len(nodes) != 1):
                 raise GraphUpdateRefused(f"{op.key}: invalid launch count")
             launches = []
-            for node in map(int, site.nodes):
-                kernel = kernels[template].get(node)
+            for node in nodes:
                 if owners[template][node] != 1:
                     raise GraphUpdateRefused(f"{op.key}: missing or overlapping node")
-                if kernel is None:
-                    if isinstance(op, TensorRegion):
-                        if template not in members:
-                            members[template] = set(
-                                map(int, driver.nodes(entry.template))
-                            )
-                        if node in members[template]:
-                            continue
+                kernel = kernels[template].get(node)
+                if kernel is not None:
+                    launches.append((node, kernel.func, kernel.launch))
+                    continue
+                # Only tensor regions may span non-kernel nodes in this graph.
+                if tensor_region and template not in members:
+                    members[template] = set(map(int, driver.nodes(entry.template)))
+                if not tensor_region or node not in members[template]:
                     raise GraphUpdateRefused(f"{op.key}: missing node")
-                launches.append((node, kernel.func, kernel.launch))
             values = (*site.args, *site.kwargs.get("out", ()))
             layout = (
                 tuple(t.layout_key() for t in values)
-                if isinstance(op, TensorRegion)
+                if tensor_region
                 else dense_layout(values, op.output)
             )
-            calls.append(
-                MappedCall(
-                    op, template, tuple(launches), layout, tuple(map(int, site.nodes))
-                )
-            )
+            calls.append(MappedCall(op, template, tuple(launches), layout, nodes))
         result[op.key] = tuple(calls)
     return result

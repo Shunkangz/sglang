@@ -1,9 +1,4 @@
-"""Opt-in discovery for trusted, loaded modules of dense tensor launchers.
-
-Scan once outside capture. Pass discovered.operators to registry.scope, then
-use OperatorTransaction.from_discovered at a drained rank barrier. Never import
-a module, run its initializer or infer locality from a kernel name.
-"""
+"""Discover loaded tensor launchers without importing or executing candidate modules."""
 
 from __future__ import annotations
 
@@ -80,12 +75,7 @@ def _local_function(fn, namespace, name):
 
 
 def loaded_operators():
-    """Select observers once per outer serving capture, never during replay.
-
-    Do not import files, inspect lazy modules or run a provider while walking.
-    A bytecode hit permits observation only. Re-parse both source generations
-    and match the exact function object before trusting any observed site.
-    """
+    """A bytecode match permits observation only; validate source before use."""
     enrolled = list(serving_operators())
     seen = {id(op.fn.__code__) for op in enrolled}
     roots = ("sglang.srt.layers.", "sglang.srt.models.", "sglang.kernels.")
@@ -135,11 +125,13 @@ class _RegionEdit:
     old_count: int
     chain: Pointwise
 
-    def probe_reference(self) -> FunctionType:
-        # A scheduler-side canary is not a serving call. Only the private
-        # copy gets a synthetic filename; publish the original target code.
+    def prepare(self, entries):
+        # Do not attribute scratch calls to the published source generation.
         code = self.target.replace(co_filename="<live_update.pointwise_probe>")
-        return FunctionType(code, {"__builtins__": {}})
+        probe = FunctionType(code, {"__builtins__": {}})
+        return prepare_operator(
+            self.op, self.chain.launch, entries, region_reference=probe
+        )
 
 
 def _pointwise_edits(selected, old, new, filename) -> list[_RegionEdit]:
@@ -171,14 +163,19 @@ def _pointwise_edits(selected, old, new, filename) -> list[_RegionEdit]:
     return edits
 
 
-def _publish_generation(entries, selected, activate, restore):
-    """Advance only the verified cohort; other graphs can share its capture dict."""
+def _publish_generation(registry, entries, selected, mapping, switch):
+    """Recheck the cohort at publication and advance only its observations."""
     previous = []
 
     def publish():
         if previous:
             raise GraphUpdateRefused("operator generation already active")
-        activate()
+        current = tuple(registry.entries())
+        if tuple(map(id, entries)) != tuple(
+            map(id, current)
+        ) or mapping != map_operators(selected, current):
+            raise GraphUpdateRefused("graph changed after operator verification")
+        switch(reverse=False)
         try:
             changes = {op.key: op.observation() for op in selected}
             for entry in entries:
@@ -189,7 +186,7 @@ def _publish_generation(entries, selected, activate, restore):
             raise
 
     def undo():
-        restore()
+        switch(reverse=True)
         for entry, observation in previous:
             entry.observed_operators = observation
         previous.clear()
@@ -238,50 +235,48 @@ class DiscoveredModule:
         entries = tuple(registry.entries())
         mapping = map_operators(selected, entries)
 
-        def recheck():
-            current = tuple(registry.entries())
-            if tuple(map(id, entries)) != tuple(
-                map(id, current)
-            ) or mapping != map_operators(selected, current):
-                raise GraphUpdateRefused("graph changed after operator verification")
-
         if any(op.output is not None for op in selected):
+            prepared, switch = self._dispatch(plan, new, selected, entries)
+        else:
+            if plan.kernel_paths or plan.kernel_families:
+                raise GraphUpdateRefused("kernel edit outside pointwise regions")
+            prepared, switch = self._pointwise(new, selected, entries, mapping)
+        return prepared, *_publish_generation(
+            registry, entries, selected, mapping, switch
+        )
+
+    def _dispatch(self, plan, new, selected, entries):
+        def check_binding():
             if (
-                requested != {MOE_KEY}
-                or sys.modules.get(MOE_MODULE) is not self.module
+                sys.modules.get(MOE_MODULE) is not self.module
                 or selected != serving_operators()
-                or (plan.kernel_paths and plan.kernel_paths != (MOE_PATH,))
-                or any(path != MOE_PATH for path, _ in plan.kernel_families)
             ):
-                raise GraphUpdateRefused("mixed or untrusted dispatch edit")
-            update = DispatchUpdate.prepare(
-                self.module, self.source, new, entries, kernel_paths=plan.kernel_paths
-            )
+                raise GraphUpdateRefused("changed dispatch binding")
 
-            def check_dispatch():
-                if (
-                    sys.modules.get(MOE_MODULE) is not self.module
-                    or selected != serving_operators()
-                ):
-                    raise GraphUpdateRefused("changed dispatch binding")
+        if (
+            len(selected) != 1
+            or selected[0].key != MOE_KEY
+            or (plan.kernel_paths and plan.kernel_paths != (MOE_PATH,))
+            or any(path != MOE_PATH for path, _ in plan.kernel_families)
+        ):
+            raise GraphUpdateRefused("mixed or untrusted dispatch edit")
+        check_binding()
+        update = DispatchUpdate.prepare(
+            self.module, self.source, new, entries, kernel_paths=plan.kernel_paths
+        )
 
-            def publish():
-                recheck()
-                check_dispatch()
+        def switch(*, reverse):
+            check_binding()
+            if not reverse:
                 update.commit(self.module)
-
-            def restore_dispatch():
-                check_dispatch()
-                if selected[0].fn.__code__ is not update.target.code:
-                    raise GraphUpdateRefused("changed dispatch binding before undo")
+            elif selected[0].fn.__code__ is update.target.code:
                 update.restore(self.module)
+            else:
+                raise GraphUpdateRefused("changed dispatch binding before undo")
 
-            return {MOE_KEY: update.prepared}, *_publish_generation(
-                entries, selected, publish, restore_dispatch
-            )
+        return {MOE_KEY: update.prepared}, switch
 
-        if plan.kernel_paths or plan.kernel_families:
-            raise GraphUpdateRefused("kernel edit outside pointwise regions")
+    def _pointwise(self, new, selected, entries, mapping):
         namespace = vars(self.module)
         module_name = self.module.__name__
         loaded = sys.modules.get(module_name)
@@ -308,15 +303,6 @@ class DiscoveredModule:
             for call in mapping[edit.op.key]:
                 if len(call.launches) != edit.old_count or len(set(call.layout)) != 1:
                     raise GraphUpdateRefused("unexpected pointwise launches or layout")
-        prepared = {
-            edit.op.key: prepare_operator(
-                edit.op,
-                edit.chain.launch,
-                entries,
-                region_reference=edit.probe_reference(),
-            )
-            for edit in edits
-        }
 
         def switch(*, reverse):
             check(reverse)
@@ -324,10 +310,4 @@ class DiscoveredModule:
                 ((e.op.fn, e.previous, e.target) for e in edits), reverse=reverse
             )
 
-        def activate():
-            recheck()
-            switch(reverse=False)
-
-        return prepared, *_publish_generation(
-            entries, selected, activate, lambda: switch(reverse=True)
-        )
+        return {edit.op.key: edit.prepare(entries) for edit in edits}, switch
