@@ -202,13 +202,17 @@ class ForwardSites:
     def select(self, key, code):
         if not return_candidate(key):
             return False
+        from sglang.srt.live_update.cuda_graph.forward_expression import has_expression
+
         if "prepare" in code.co_names:
             offsets = _prepare_offsets(list(dis.get_instructions(code)))
             if offsets:
                 self.offsets[id(code)] = offsets
                 # Count the parent even if its own return is a tuple.
                 return True
-        return select_return(key, code)
+        # Direct expressions and tuple-returning parents have no LOAD_FAST
+        # return slot. Their PY_RETURN still counts every invocation.
+        return select_return(key, code) or has_expression(code)
 
     def prepared(self, key, code, offset, value):
         member = self.offsets.get(id(code), {}).get(offset)
@@ -217,7 +221,12 @@ class ForwardSites:
 
 
 # The combined capture observer uses the same roots before entering Python.
-FORWARD_ROOTS = ("srt/models/", "srt/layers/")
+FORWARD_ROOTS = (
+    "srt/models/",
+    "srt/layers/",
+    "srt/speculative/",
+    "srt/model_executor/",
+)
 
 
 def return_candidate(key):
@@ -226,8 +235,10 @@ def return_candidate(key):
     return (
         path.startswith(FORWARD_ROOTS)
         and path.endswith(".py")
+        and all(part.isidentifier() for part in path[:-3].split("/"))
         and cls.isidentifier()
-        and method in ("forward", "forward_cuda", "forward_native")
+        and method.isidentifier()
+        and (method == "forward" or method.startswith("forward_"))
         and key != FORWARD
     )
 
@@ -337,7 +348,7 @@ def forward_swaps(key, old, new, entries):
         return [post_logits_swap(old, new, entries)]
     if not return_candidate(key):
         raise GraphUpdateRefused("unsupported forward source")
-    return _map_method(key, ast.parse(old), ast.parse(new), entries)
+    return _map_method(key, ast.parse(old), ast.parse(new), tuple(entries))
 
 
 def source_swaps(keys, old, new, entries):
@@ -362,6 +373,9 @@ def source_swaps(keys, old, new, entries):
         fn.body = _forward_body(before, key).body
     if ast.dump(before) != ast.dump(after):
         raise GraphUpdateRefused("uncovered edit in forward source group")
+    # Discovery, layout checks and every sibling must see the same graphs,
+    # even if the caller provided a one-shot iterator.
+    entries = tuple(entries)
     mappings = []
     for key in keys:
         # Per-method matchers remove recognized statements in place. Work on
@@ -384,17 +398,15 @@ def source_swaps(keys, old, new, entries):
 
 
 def _map_method(key, before, after, entries):
+    from sglang.srt.live_update.cuda_graph.forward_expression import expression_swaps
     from sglang.srt.live_update.cuda_graph.forward_region import forward_region_swaps
 
-    regions = forward_region_swaps(
-        key,
-        before,
-        after,
-        _forward_body(before, key),
-        _forward_body(after, key),
-        entries,
-        return_op(key),
-    )
+    old_fn, new_fn = _forward_body(before, key), _forward_body(after, key)
+    parent = return_op(key)
+    expressions = expression_swaps(key, before, after, old_fn, new_fn, entries, parent)
+    if expressions:
+        return expressions
+    regions = forward_region_swaps(key, before, after, old_fn, new_fn, entries, parent)
     if regions:
         return regions
     previous, current = _chains(before, key), _chains(after, key)

@@ -183,6 +183,13 @@ class OperatorTransaction:
         return cls(step, plan, prepared, **bindings)
 
     @classmethod
+    def from_discovered(cls, step, plan, discovered, new):
+        prepared, activate, restore = discovered.prepare(
+            plan, new, step.updater.registry
+        )
+        return cls(step, plan, prepared, activate=activate, restore=restore)
+
+    @classmethod
     def from_dispatch(cls, step, module, plan, old, new):
         if plan.kernel_paths and tuple(plan.kernel_paths) != (MOE_PATH,):
             raise GraphUpdateRefused("mixed kernel edits")

@@ -6,8 +6,10 @@ import contextlib
 import functools
 import sys
 import threading
+import weakref
 from collections import Counter
 from dataclasses import dataclass, field
+from types import CodeType, FunctionType
 from typing import Any
 
 import torch
@@ -34,11 +36,25 @@ class TritonCapture:
     launches: dict[tuple, tuple] = field(default_factory=dict)
     counts: Counter = field(default_factory=Counter)
     incomplete: set[str] = field(default_factory=set)
+    # Source evidence only. Do not keep launcher closures, grid or activations.
+    sources: dict[int, tuple[weakref.ref, CodeType]] = field(default_factory=dict)
+    source_counts: Counter = field(default_factory=Counter)
+    ambiguous: set[int] = field(default_factory=set)
 
     def record(self, jit, compiled, args, kwargs):
         handle = int(compiled.function)
-        self.owners[handle] = compiled
         fn = getattr(jit, "fn", None)
+        if self.owners.setdefault(handle, compiled) is not compiled:
+            self.ambiguous.add(handle)
+        if type(fn) is FunctionType:
+            previous = self.sources.get(handle)
+            if previous is None:
+                self.sources[handle] = weakref.ref(fn), fn.__code__
+            elif previous[0]() is not fn or previous[1] is not fn.__code__:
+                self.ambiguous.add(handle)
+            self.source_counts[handle] += 1
+        else:
+            self.ambiguous.add(handle)
         if getattr(fn, "__module__", None) != MOE_MODULE:
             return
         name = fn.__name__
@@ -91,6 +107,15 @@ class TritonCapture:
             _Unfreezable,
         ):
             self.incomplete.add(MOE_MODULE)
+
+
+def pin_launches(owners):
+    """Retain the compiled objects behind captured CUfunctions through rollback."""
+
+    def pin(jit, compiled, args, kwargs):
+        owners[int(compiled.function)] = compiled
+
+    return observe_launches(pin)
 
 
 @contextlib.contextmanager

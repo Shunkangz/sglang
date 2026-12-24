@@ -10,7 +10,7 @@ the lighter work in place:
                     configuration; edit the template copies and push each into its executable
     REINSTANTIATE   nodes or edges change (a PDL edge made a full dependency, a node added): edit a clone of each
                     template, instantiate it, and install the executable under SGLang's graph object
-    RECAPTURE       a changed Python function ran while graphs were captured, backends are rebuilt, or the
+    RECAPTURE       an edit lacks complete coverage, a backend changes graph-bound state, or the
                     templates cannot be trusted: release and capture again (stages.rebuild)
 
 Modules:
@@ -75,6 +75,16 @@ Where it meets SGLang:
   ``cuda_jit/{spec_id}/run``, and pass the original CUmodules to ``build_route_warp_swaps``.
   A refused or incomplete mapping requires recapture of the transaction, never a partial swap.
 - Any graph change marks a saved graph archive stale (``RankScheduler.invalidate_cuda_graph_archive``, Part 2.4).
+
+Automatic boundaries and trusted providers:
+
+- Python 3.12+ ``registered`` captures observe eligible loaded launchers. At an idle barrier,
+  call ``source_update.apply_changes(step, plan, changes, gather=...)`` on every rank.
+  Recapture on None; undo receipts in reverse order with ``step.undo(expected=receipt)``.
+- For ``TensorRegion.bind`` supply trusted references, out launchers and legal input domains.
+  For ``JITProvider.prepare`` change the revision whenever compilation inputs change.
+- ``GraphStep.decide_backend(..., replace_instance=True)`` supports compatible FlashAttention
+  refreshes only. Changed KV storage or metadata requires recapture.
 
 Replacing a static region (e.g. two ReLUs followed by RoPE):
 

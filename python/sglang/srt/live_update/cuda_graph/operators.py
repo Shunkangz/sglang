@@ -9,14 +9,18 @@ from __future__ import annotations
 import inspect
 import math
 from dataclasses import dataclass
+from functools import partial
 from types import FunctionType
 from typing import Callable
 
 import torch
 
 from sglang.srt.live_update.cuda_graph import driver, native
-from sglang.srt.live_update.cuda_graph.recording import OpSite, TensorMeta
-from sglang.srt.live_update.cuda_graph.region_record import _frozen_region_site
+from sglang.srt.live_update.cuda_graph.recording import OpSite, TensorMeta, _Unfreezable
+from sglang.srt.live_update.cuda_graph.region_record import (
+    _frozen_region_site,
+    _region_tensors,
+)
 from sglang.srt.live_update.cuda_graph.spec import GraphUpdateRefused
 
 
@@ -32,6 +36,7 @@ class Operator:
     key: str
     fn: FunctionType
     output: int | None = None
+    plain_tensors: bool = False
 
     def __post_init__(self):
         if not isinstance(self.fn, FunctionType) or not self.key:
@@ -56,10 +61,98 @@ class Operator:
             raise ValueError("invalid output index")
 
     @classmethod
-    def from_function(cls, fn, *, output=None):
+    def from_function(cls, fn, *, output=None, plain_tensors=False):
         """Use the same package-relative keys as the source planner."""
         package = fn.__module__.removeprefix("sglang.").replace(".", "/")
-        return cls(f"{package}.py::{fn.__qualname__}", fn, output)
+        return cls(f"{package}.py::{fn.__qualname__}", fn, output, plain_tensors)
+
+    def observation(self):
+        return self.fn, self.fn.__code__, self.output, self.plain_tensors
+
+
+_EMPTY_CELL = object()
+
+
+def _cell_value(cell):
+    try:
+        return cell.cell_contents
+    except ValueError:
+        return _EMPTY_CELL
+
+
+@dataclass(frozen=True)
+class TensorRegion(Operator):
+    """Trusted local tensor ABI; inputs may be indices, outputs a flat tuple.
+
+    This only records a boundary. The provider must supply domain-valid
+    canaries, never uniform random values for arbitrary indices or masks.
+    """
+
+    prefix: tuple = ()
+
+    @classmethod
+    def bind(cls, key, fn):
+        """Observe a positional partial's underlying code without wrapping it."""
+        if type(fn) is partial:
+            if fn.keywords:
+                raise ValueError("unsupported region keyword binding")
+            return cls(key, fn.func, prefix=fn.args)
+        return cls(key, fn)
+
+    def __post_init__(self):
+        if (
+            not isinstance(self.fn, FunctionType)
+            or not self.key
+            or self.output is not None
+        ):
+            raise ValueError("expected a named tensor region")
+        code = self.fn.__code__
+        if (
+            code.co_kwonlyargcount != len(self.fn.__kwdefaults__ or {})
+            or len(self.prefix) > code.co_argcount
+            or code.co_flags
+            & (
+                inspect.CO_VARKEYWORDS
+                | inspect.CO_GENERATOR
+                | inspect.CO_COROUTINE
+                | inspect.CO_ASYNC_GENERATOR
+            )
+            or not (code.co_argcount or code.co_flags & inspect.CO_VARARGS)
+        ):
+            raise ValueError("expected a positional tensor region")
+
+    def bindings(self):
+        values = dict(
+            zip(
+                self.fn.__code__.co_freevars,
+                map(_cell_value, self.fn.__closure__ or ()),
+                strict=True,
+            )
+        )
+        values.update(zip(self.fn.__code__.co_varnames, self.prefix))
+        defaults = self.fn.__defaults__ or ()
+        end = self.fn.__code__.co_argcount
+        for i, v in enumerate(defaults, end - len(defaults)):
+            # Optional positional tensors often default to None but the caller
+            # supplies them. They must be recorded, never dropped as constants.
+            if i >= len(self.prefix) and type(v) in (bool, int, float):
+                values[self.fn.__code__.co_varnames[i]] = v
+        values.update(self.fn.__kwdefaults__ or {})
+        if any(isinstance(v, torch.Tensor) for v in values.values()):
+            raise ValueError("pass tensor captures as explicit region arguments")
+        return values
+
+    def observation(self):
+        return (*super().observation(), self.bindings())
+
+    def inputs(self, local, names, bindings):
+        if any(local.get(k, _EMPTY_CELL) is not v for k, v in bindings.items()):
+            raise GraphUpdateRefused("ambiguous region closure or static arguments")
+        args = tuple(local[n] for n in names if n not in bindings)
+        code = self.fn.__code__
+        if code.co_flags & inspect.CO_VARARGS:
+            args += local[code.co_varnames[code.co_argcount + code.co_kwonlyargcount]]
+        return args
 
 
 def dense_layout(values, output):
@@ -157,6 +250,8 @@ class OperatorCall:
         return tuple(reversed(nodes))
 
     def site(self, nodes):
+        if isinstance(self.op, TensorRegion):
+            return _frozen_region_site(self.op.key, nodes, self.args, self.result)
         if any(driver.node_kind(n) != "kernel" for n in nodes):
             raise ValueError("not a local kernel chain")
         args = tuple(_meta(a) if type(a) is tuple else a for a in self.args)
@@ -224,14 +319,14 @@ def operator_hooks(registry, operators):
         (op,) = operators
         code = op.fn.__code__
         codes = (code,)
-        keys = {op.key: (op.fn, code, op.output)}
+        keys = {op.key: op.observation()}
         single = op, code.co_varnames[: code.co_argcount]
     else:
         single = None
         keys, selected = {}, {}
         for op in operators:
             code = op.fn.__code__
-            keys[op.key] = (op.fn, code, op.output)
+            keys[op.key] = op.observation()
             selected[id(code)] = op, code.co_varnames[: code.co_argcount]
         if len(selected) != len(operators) or len(keys) != len(operators):
             raise ValueError("ambiguous operator registration")
@@ -257,11 +352,18 @@ def operator_hooks(registry, operators):
             if (
                 code is not op.fn.__code__
                 or frame.f_globals is not op.fn.__globals__
-                or code.co_freevars
+                or (code.co_freevars and not isinstance(op, TensorRegion))
             ):
                 raise GraphUpdateRefused("unbound operator globals or closure")
             local = frame.f_locals
-            if len(names) == 1:
+            if op.plain_tensors and any(
+                type(local[n]) is not torch.Tensor for n in names
+            ):
+                raise GraphUpdateRefused("custom tensor dispatch is not supported")
+            if isinstance(op, TensorRegion):
+                args = op.inputs(local, names, keys[op.key][4])
+                frozen = _region_tensors(args)
+            elif len(names) == 1:
                 value = local[names[0]]
                 args = (value,)
                 frozen = (_snapshot(value),)
@@ -272,7 +374,7 @@ def operator_hooks(registry, operators):
             call.probe = probe
             calls.append(call)
             pending[id(frame)] = raw, stream, count, args, call
-        except (GraphUpdateRefused, ValueError, KeyError) as exc:
+        except (GraphUpdateRefused, ValueError, KeyError, _Unfreezable) as exc:
             registry.reject_operator(raw, op.key, str(exc) or "unsupported operator")
 
     def finish(frame, result):
@@ -289,7 +391,9 @@ def operator_hooks(registry, operators):
                 or info[0] != raw
             ):
                 raise GraphUpdateRefused("capture or operator layout changed")
-            if len(args) == 1:
+            if isinstance(op, TensorRegion):
+                unchanged = _region_tensors(args) == call.args
+            elif len(args) == 1:
                 unchanged = _snapshot(args[0]) == call.args[0]
             else:
                 unchanged = tuple(map(_snapshot, args)) == call.args
@@ -303,7 +407,12 @@ def operator_hooks(registry, operators):
                 or (call.prior and int(frontier[0]) in map(int, call.prior))
             ):
                 raise GraphUpdateRefused("expected a new stream-local launch")
-            if op.output is None:
+            if isinstance(op, TensorRegion):
+                outputs = result if isinstance(result, tuple) else (result,)
+                call.result = _region_tensors(outputs)
+            elif op.output is None:
+                if op.plain_tensors and type(result) is not torch.Tensor:
+                    raise ValueError("custom tensor result")
                 if not isinstance(result, torch.Tensor):
                     raise ValueError("expected a single tensor result")
                 call.result = _snapshot(result)
@@ -311,7 +420,7 @@ def operator_hooks(registry, operators):
                 raise ValueError("expected a single output-buffer launch")
             call.count = count
             call.last = frontier[0]
-        except (GraphUpdateRefused, ValueError) as exc:
+        except (GraphUpdateRefused, ValueError, _Unfreezable) as exc:
             registry.reject_operator(raw, op.key, str(exc) or "unsupported result")
 
     return OperatorHooks(codes, keys, start, finish, pending.clear, probe)

@@ -126,6 +126,15 @@ def unary_calls(key, code, begin, observe_link=None):
 
 
 def region_calls(key, code, begin, observe_gate, observe_link=None):
+    from sglang.srt.live_update.cuda_graph.forward_expression import expression_calls
+
+    handlers = _legacy_calls(key, code, begin, observe_gate, observe_link)
+    if observe_link is not None:
+        expression_calls(key, code, handlers, observe_link)
+    return handlers
+
+
+def _legacy_calls(key, code, begin, observe_gate, observe_link):
     handlers = unary_calls(key, code, begin, observe_link)
     window = _gate_window(code)
     if window is None:
@@ -418,7 +427,9 @@ def _check_pairs(entries, gate, tail):
                 claimed.add(int(node))
 
 
-def _verified_region(key, parent, entries, name, arity, old_ops, new_ops):
+def _verified_region(
+    key, parent, entries, name, arity, old_ops, new_ops, *, launchers=None
+):
     layouts = {}
     signatures = []
     for entry in entries:
@@ -451,7 +462,7 @@ def _verified_region(key, parent, entries, name, arity, old_ops, new_ops):
                 )
             )
         samples.append(inputs)
-    reference, launch = _launchers(new_ops)
+    reference, launch = launchers or _launchers(new_ops)
     swap = verify_region_swap(
         RegionSwap(
             region=name,
