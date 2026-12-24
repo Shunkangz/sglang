@@ -9,7 +9,11 @@ from types import CodeType, FunctionType, ModuleType
 import msgspec
 
 from sglang.srt.live_update.cuda_graph import forward, rank
-from sglang.srt.live_update.cuda_graph.operator_discovery import DiscoveredModule
+from sglang.srt.live_update.cuda_graph.operator_discovery import (
+    DiscoveredModule,
+    check_graph_plan,
+    switch_code,
+)
 from sglang.srt.live_update.cuda_graph.operator_replay import PreparedOperator
 from sglang.srt.live_update.cuda_graph.operator_update import OperatorTransaction
 from sglang.srt.live_update.cuda_graph.spec import (
@@ -17,8 +21,6 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphUpdateRefused,
     RegionSwap,
 )
-from sglang.srt.live_update.plan import Level
-from sglang.srt.live_update.recorder import Stage
 
 
 def _module(path):
@@ -68,8 +70,11 @@ def _forward(module, change, keys, registry):
             raise GraphUpdateRefused(f"{key}: ambiguous or stale forward binding")
         bindings.append((cls, owner, method, fn, fn.__code__, after[name][0]))
 
+    def generation(entries):
+        return tuple((id(e), int(e.template), e.installed) for e in entries)
+
     entries = registry.entries()
-    generation = tuple((id(e), int(e.template), e.installed) for e in entries)
+    captured = generation(entries)
     prepared = {}
     for swap, launch in forward.source_swaps(keys, change.old, change.new, entries):
         name = swap.region if isinstance(swap, RegionSwap) else swap.op
@@ -80,9 +85,7 @@ def _forward(module, change, keys, registry):
     def switch(reverse):
         if _module(change.path) is not module:
             raise GraphUpdateRefused("forward module was reloaded")
-        if not reverse and generation != tuple(
-            (id(e), int(e.template), e.installed) for e in registry.entries()
-        ):
+        if not reverse and captured != generation(registry.entries()):
             raise GraphUpdateRefused("forward graph generation changed")
         for cls, owner, method, fn, old, new in bindings:
             if (
@@ -91,15 +94,7 @@ def _forward(module, change, keys, registry):
                 or fn.__code__ is not (new if reverse else old)
             ):
                 raise GraphUpdateRefused("forward changed after verification")
-        changed = []
-        try:
-            for _, _, _, fn, old, new in bindings:
-                fn.__code__ = old if reverse else new
-                changed.append((fn, old, new))
-        except Exception:
-            for fn, old, new in reversed(changed):
-                fn.__code__ = new if reverse else old
-            raise
+        switch_code((binding[3:] for binding in bindings), reverse=reverse)
 
     return prepared, lambda: switch(False), lambda: switch(True)
 
@@ -110,28 +105,16 @@ def prepare_changes(step, plan, changes):
     Only checked providers may claim a source change. Unresolved edits raise
     GraphUpdateRefused before publication, allowing a unanimous fallback.
     """
+    check_graph_plan(plan)
     groups = defaultdict(list)
     for fn in plan.functions:
         path, sep, name = fn.function.partition("::")
-        if (
-            not sep
-            or not name
-            or not fn.swappable
-            or fn.level is not Level.MODEL_FORWARD
-            or Stage.GRAPHS not in fn.stages
-            or set(fn.stages) - {Stage.GRAPHS, Stage.FWD}
-        ):
-            raise GraphUpdateRefused("uncovered function or lifecycle stage")
+        if not sep or not name:
+            raise GraphUpdateRefused("expected a source path and function name")
         groups[path].append(fn)
     changes = tuple(changes)
     if (
-        not groups
-        or plan.level is not Level.MODEL_FORWARD
-        or plan.rerun != (Stage.GRAPHS,)
-        or plan.stale
-        or plan.refused
-        or plan.reload_weights
-        or plan.reenter_event_loop
+        plan.reenter_event_loop
         or len(groups) != len(changes)
         or set(groups) != {c.path for c in changes}
         or any(not c.old or not c.new for c in changes)

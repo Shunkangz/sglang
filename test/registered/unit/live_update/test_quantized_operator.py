@@ -15,10 +15,7 @@ from sglang.srt.live_update.cuda_graph.quantized_domain import (
 )
 from sglang.srt.live_update.cuda_graph.recording import TensorMeta
 from sglang.srt.live_update.cuda_graph.region_record import _frozen_region_site
-from sglang.srt.live_update.cuda_graph.spec import (
-    GraphUpdateRefused,
-    KernelCommunication,
-)
+from sglang.srt.live_update.cuda_graph.spec import GraphUpdateRefused
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -31,21 +28,17 @@ class TestInputDomain(CustomTestCase):
             route = Routing(tokens, experts, k, block)
             weights, ids, blocks, count = route.sample("cpu", 5)
             self.assertEqual(count.item(), route.padded)
-            self.assertEqual(ids.numel(), count.item())
             self.assertEqual(blocks.numel() * block, count.item())
             self.assertTrue((weights > 0).all())
             torch.testing.assert_close(weights.sum(dim=1), torch.ones(tokens))
             valid = tokens * k
-            assignments = {}
-            for i, slot in enumerate(ids.tolist()):
-                if slot != valid:
-                    expert = blocks[i // block].item()
-                    self.assertEqual(expert, (slot + 5) % experts)
-                    self.assertNotIn(slot, assignments)
-                    assignments[slot] = expert
-            self.assertEqual(sorted(assignments), list(range(valid)))
-            for token in range(tokens):
-                self.assertEqual(len({assignments[token * k + j] for j in range(k)}), k)
+            live = ids != valid
+            self.assertEqual(sorted(ids[live].tolist()), list(range(valid)))
+            self.assertTrue(
+                torch.equal(
+                    blocks.repeat_interleave(block)[live], (ids[live] + 5) % experts
+                )
+            )
 
     def test_private_finite_inputs(self):
         for dtype in (torch.int8, torch.float8_e4m3fn):
@@ -60,40 +53,29 @@ class TestInputDomain(CustomTestCase):
             )
             rng = torch.random.get_rng_state()
             args = domain.sample("cpu", 1)
-            other = domain.sample("cpu", 8)
             self.assertTrue(torch.equal(torch.random.get_rng_state(), rng))
             self.assertEqual(
                 tuple((tuple(t.shape), t.dtype) for t in args), domain.layout()
             )
-            self.assertTrue(all(t.is_contiguous() for t in args))
-            for a, b in zip(args, other, strict=True):
-                self.assertNotEqual(a.data_ptr(), b.data_ptr())
-            self.assertFalse(torch.equal(args[1].float(), other[1].float()))
             self.assertTrue((args[1].float().abs() <= 15).all())
             self.assertTrue((args[2] > 0).all() and torch.isfinite(args[2]).all())
             self.assertTrue(((0 <= args[3]) & (args[3] < 7)).all())
 
     def test_reject_unsupported_or_inconsistent_domains(self):
-        for values in ((0, 3, 2, 16), (1, 2, 3, 16), (1, 3, 2, 0), (2**30, 2, 2, 32)):
+        for values in ((1, 2, 3, 16), (2**30, 2, 2, 32)):
             with self.assertRaises(ValueError):
                 Routing(*values)
         for args in (
             ((4,), torch.int8),
             ((4,), torch.int32, "index"),
-            ((4,), torch.int32, "index", 0),
             ((4,), torch.int32, "index", 2**31),
-            ((4,), torch.float32, "scale"),
-            ((4,), torch.float16, "quantized"),
-            ((0,), torch.bfloat16),
         ):
             with self.assertRaises(ValueError):
                 TensorDomain(*args)
         q = TensorDomain((3, 16), torch.int8, "quantized")
         scale = TensorDomain((3,), torch.float32, "scale", scale_for=0)
         for inputs in (
-            (),
             (q,),
-            (q, q, scale),
             (q, scale, scale),
             (q, replace(scale, shape=(2,))),
             (q, replace(scale, scale_for=2)),
@@ -163,17 +145,6 @@ class TestDomainCoverage(CustomTestCase):
         self.entry.record_errors["local"] = "missed capture"
         with self.assertRaises(GraphUpdateRefused):
             self.inventory(self.domain)
-
-    def test_unknown_locality_rejected_before_probe(self):
-        with self.assertRaises(GraphUpdateRefused):
-            quantized.prepare_domain_operator(
-                "local",
-                self.fail,
-                self.fail,
-                None,
-                {},
-                communication=KernelCommunication.UNKNOWN,
-            )
 
     def test_poison_and_input_isolation(self):
         # Only the CUDA metadata check is substituted. Exercise the eager

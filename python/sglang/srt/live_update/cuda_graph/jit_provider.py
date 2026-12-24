@@ -24,7 +24,7 @@ from sglang.srt.live_update.cuda_graph.operator_replay import (
     PreparedOperator,
     _run_stage,
     _scratch,
-    observed_sites,
+    _unique_sites,
     prepare_operator,
 )
 from sglang.srt.live_update.cuda_graph.operators import Operator, dense_layout
@@ -327,13 +327,7 @@ class JITProvider:
         reference = op.fn if region_reference is None else region_reference
         _require_local(_LOCAL, op.key, op.fn, reference)
         entries = tuple(entries)
-        layouts = {}
-        for _, site in observed_sites(op, entries):
-            out = site.kwargs.get("out", ())
-            if op.output is None and len(out) != 1:
-                raise GraphUpdateRefused("expected one JIT region output")
-            args = (*site.args, *out)
-            layouts.setdefault(dense_layout(args, op.output), args)
+        _, layouts = _unique_sites(op, entries)
 
         driver.forget_functions()
         choices = {}

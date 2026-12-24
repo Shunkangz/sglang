@@ -86,7 +86,7 @@ Automatic boundaries and trusted providers:
   At an idle barrier, call ``source_update.apply_changes(step, plan, changes, gather=...)`` on
   every participating rank for checked pointwise, forward or MoE dispatch edits. It owns both
   eager activation and graph publication. A None result requires the normal recapture path.
-  See ``bench_operator_discovery.py`` for compensation and consecutive generations.
+  Undo receipts on every rank in reverse order with ``step.undo(expected=receipt)``.
 - A trusted provider may instead enroll ``TensorRegion.bind(key, fn)`` in ``registry.scope``
   before capture. Calls to the original function record tensor boundaries without decorators.
   Non-tensor bindings must be immutable for the generation. The provider still supplies the

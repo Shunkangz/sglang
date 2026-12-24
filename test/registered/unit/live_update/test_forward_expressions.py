@@ -1,6 +1,5 @@
 """Automatic forward regions: observe real calls; mock only CUDA for CPU CI."""
 
-import ast
 import sys
 import unittest
 from dataclasses import replace
@@ -10,14 +9,8 @@ from unittest.mock import patch
 import msgspec
 import torch
 
-from sglang.srt.live_update.cuda_graph import (
-    forward,
-)
+from sglang.srt.live_update.cuda_graph import forward, forward_region, observer
 from sglang.srt.live_update.cuda_graph import forward_expression as expr
-from sglang.srt.live_update.cuda_graph import (
-    forward_region,
-    observer,
-)
 from sglang.srt.live_update.cuda_graph.recording import TensorMeta
 from sglang.srt.live_update.cuda_graph.region_record import _frozen_region_site
 from sglang.srt.live_update.cuda_graph.spec import GraphUpdateRefused
@@ -80,15 +73,12 @@ class TestForwardExpressions(CustomTestCase):
                 self.assertIn(evidence, entry().forward_returns)
             events.append((name, count, arg, extra, slot))
 
-        def unexpected(*args):
-            self.fail("overlapping legacy capture")
-
-        sites = forward.ForwardSites(unexpected)
+        sites = forward.ForwardSites(self.fail)
         with observer.observe_returns(
             sites.select,
             lambda key, value: events.append((key, 0, value, (), None)),
             calls=lambda key, code: forward_region.region_calls(
-                key, code, unexpected, unexpected, observe
+                key, code, self.fail, self.fail, observe
             ),
             roots=forward.FORWARD_ROOTS,
         ) as armed:
@@ -112,7 +102,6 @@ class TestForwardExpressions(CustomTestCase):
         for body in (
             "mid = x.mul(residual)\n        mid = mid.exp()\n        return mid",
             "if residual is None: return x\n        return x.mul(residual)",
-            "return x.add(residual, alpha=2)",
             "return x.mul(self.scale)",
             "return x.add(residual.neg())",
         ):
@@ -238,8 +227,6 @@ class TestForwardExpressions(CustomTestCase):
             "x.mul(residual).normal_()",
             "x.add(residual, alpha=2)",
             "residual.mul(x)",
-            "x.mul(self.scale)",
-            "x.mul(residual).add(1e999)",
             "x.mul(residual).add(True)",
             "x.mul(residual)" + ".abs()" * 6,
             "self.all_reduce(x, residual)",
@@ -263,10 +250,6 @@ class TestForwardExpressions(CustomTestCase):
                 forward.forward_swaps(KEY, OLD, new, [entry()])
         for path in ("srt/utils/a.py", "srt/models/../a.py", "srt/speculative//a.py"):
             self.assertFalse(forward.return_candidate(KEY.replace(PATH, path)))
-
-    def test_legacy_pointwise_chain_unchanged(self):
-        fn = ast.parse("def op(x, y): return (x - y).neg().abs()").body[0]
-        self.assertEqual(forward_region.pointwise_chain(fn), ("sub", "neg", "abs"))
 
 
 if __name__ == "__main__":

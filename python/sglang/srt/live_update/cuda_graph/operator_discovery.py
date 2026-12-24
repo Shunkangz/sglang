@@ -35,6 +35,50 @@ from sglang.srt.live_update.plan import Level
 from sglang.srt.live_update.recorder import Stage
 
 
+def check_graph_plan(plan):
+    """Both direct discovery and multi-file updates require graph-only edits."""
+    if (
+        plan.level is not Level.MODEL_FORWARD
+        or plan.rerun != (Stage.GRAPHS,)
+        or plan.refused
+        or plan.stale
+        or plan.reload_weights
+        or not plan.functions
+        or any(
+            not f.swappable
+            or f.level is not Level.MODEL_FORWARD
+            or Stage.GRAPHS not in f.stages
+            or set(f.stages) - {Stage.GRAPHS, Stage.FWD}
+            for f in plan.functions
+        )
+    ):
+        raise GraphUpdateRefused("expected a graph-only operator plan")
+
+
+def switch_code(bindings, *, reverse):
+    """Change validated function bodies together, preserving imported aliases."""
+    changed = []
+    try:
+        for fn, old, new in bindings:
+            fn.__code__ = old if reverse else new
+            changed.append((fn, old, new))
+    except Exception:
+        for fn, old, new in reversed(changed):
+            fn.__code__ = new if reverse else old
+        raise
+
+
+def _local_function(fn, namespace, name):
+    return (
+        type(fn) is FunctionType
+        and fn.__globals__ is namespace
+        and fn.__module__ == namespace["__name__"]
+        and fn.__qualname__ == fn.__code__.co_qualname == name
+        and not fn.__defaults__
+        and not fn.__closure__
+    )
+
+
 def loaded_operators():
     """Select observers once per outer serving capture, never during replay.
 
@@ -53,13 +97,7 @@ def loaded_operators():
             continue
         for name, fn in tuple(ns.items()):
             if (
-                type(fn) is not FunctionType
-                or fn.__globals__ is not ns
-                or fn.__module__ != path
-                or fn.__qualname__ != name
-                or fn.__code__.co_qualname != name
-                or fn.__defaults__
-                or fn.__closure__
+                not _local_function(fn, ns, name)
                 or id(fn.__code__) in seen
                 or not possible_launcher(fn.__code__)
             ):
@@ -182,37 +220,16 @@ class DiscoveredModule:
             )
         for name, node in definitions.items():
             fn = namespace.get(name)
-            if not expression(node) or not isinstance(fn, FunctionType):
-                continue
             if (
-                fn.__globals__ is not namespace
-                or fn.__module__ != module.__name__
-                or fn.__qualname__ != name
-                or fn.__closure__
-                or fn.__defaults__
-                or fn.__code__ != codes.get(name)
+                _local_function(fn, namespace, name)
+                and fn.__code__ == codes.get(name)
+                and expression(node)
             ):
-                continue
-            operators.append(Operator.from_function(fn, plain_tensors=True))
+                operators.append(Operator.from_function(fn, plain_tensors=True))
         return cls(module, source, tuple(operators))
 
     def prepare(self, plan, new, registry):
-        if (
-            plan.level is not Level.MODEL_FORWARD
-            or plan.rerun != (Stage.GRAPHS,)
-            or plan.refused
-            or plan.stale
-            or plan.reload_weights
-            or not plan.functions
-            or any(
-                not f.swappable
-                or f.level is not Level.MODEL_FORWARD
-                or Stage.GRAPHS not in f.stages
-                or set(f.stages) - {Stage.GRAPHS, Stage.FWD}
-                for f in plan.functions
-            )
-        ):
-            raise GraphUpdateRefused("expected a graph-only operator plan")
+        check_graph_plan(plan)
         requested = {f.function for f in plan.functions}
         selected = tuple(op for op in self.operators if op.key in requested)
         if len(selected) != len(plan.functions) or len(requested) != len(selected):
@@ -241,21 +258,21 @@ class DiscoveredModule:
                 self.module, self.source, new, entries, kernel_paths=plan.kernel_paths
             )
 
-            def publish():
-                recheck()
+            def check_dispatch():
                 if (
                     sys.modules.get(MOE_MODULE) is not self.module
                     or selected != serving_operators()
                 ):
                     raise GraphUpdateRefused("changed dispatch binding")
+
+            def publish():
+                recheck()
+                check_dispatch()
                 update.commit(self.module)
 
             def restore_dispatch():
-                if (
-                    sys.modules.get(MOE_MODULE) is not self.module
-                    or selected != serving_operators()
-                    or selected[0].fn.__code__ is not update.target.code
-                ):
+                check_dispatch()
+                if selected[0].fn.__code__ is not update.target.code:
                     raise GraphUpdateRefused("changed dispatch binding before undo")
                 update.restore(self.module)
 
@@ -303,15 +320,9 @@ class DiscoveredModule:
 
         def switch(*, reverse):
             check(reverse)
-            changed = []
-            try:
-                for edit in edits:
-                    edit.op.fn.__code__ = edit.previous if reverse else edit.target
-                    changed.append(edit)
-            except Exception:
-                for edit in reversed(changed):
-                    edit.op.fn.__code__ = edit.target if reverse else edit.previous
-                raise
+            switch_code(
+                ((e.op.fn, e.previous, e.target) for e in edits), reverse=reverse
+            )
 
         def activate():
             recheck()

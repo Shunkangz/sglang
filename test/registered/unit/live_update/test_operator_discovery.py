@@ -2,6 +2,7 @@
 
 import ast
 import sys
+import unittest
 from dataclasses import replace
 from functools import partial
 from types import ModuleType, SimpleNamespace
@@ -36,6 +37,18 @@ def indirect(x): return x.neg().view(-1)
 NEW = SRC.replace("x.neg().abs()", "x.neg()")
 
 
+def graph_plan(*keys):
+    level = Level.MODEL_FORWARD
+    return Plan(
+        level=level,
+        rerun=(Stage.GRAPHS,),
+        functions=tuple(
+            FunctionPlan(function=key, level=level, stages={Stage.GRAPHS: ()})
+            for key in keys
+        ),
+    )
+
+
 class TestOperatorDiscovery(CustomTestCase):
     def setUp(self):
         super().setUp()
@@ -65,16 +78,7 @@ class TestOperatorDiscovery(CustomTestCase):
         self.addCleanup(scan.stop)
         self.registry = Mock()
         self.registry.entries.return_value = [self.entry]
-        level = Level.MODEL_FORWARD
-        self.plan = Plan(
-            level=level,
-            rerun=(Stage.GRAPHS,),
-            functions=(
-                FunctionPlan(
-                    function=self.op.key, level=level, stages={Stage.GRAPHS: ()}
-                ),
-            ),
-        )
+        self.plan = graph_plan(self.op.key)
 
     def test_exact_sites_not_symbol_order(self):
         calls = mapping.map_operators([self.op], [self.entry])[self.op.key]
@@ -123,41 +127,8 @@ class TestOperatorDiscovery(CustomTestCase):
         with self.assertRaisesRegex(GraphUpdateRefused, "ambiguous"):
             mapping.map_triton_source(jit.fn, [self.entry])
 
-    def test_probe_is_not_a_live_source_call(self):
-        # The recorder attributes calls by package-relative filename and
-        # qualified name. A canary must not look like an eager invocation.
-        self.module.__file__ = "/pkg/example.py"
-        original = self.module.a.__code__
-        with patch.object(discovery, "prepare_operator") as probe:
-            _, activate, restore = self.discovered.prepare(
-                self.plan, NEW, self.registry
-            )
-        reference = probe.call_args.kwargs["region_reference"]
-        self.assertFalse(reference.__code__.co_filename.startswith("/pkg/"))
-        self.assertEqual(reference(torch.tensor(2.0)).item(), -2.0)
-        self.assertIs(self.module.a.__code__, original)
-        activate()
-        try:
-            live = self.module.a.__code__
-            self.assertEqual(live.co_filename, self.module.__file__)
-            self.assertEqual(live.co_qualname, "a")
-            self.assertIsNot(live, reference.__code__)
-            self.assertEqual(self.module.a(torch.tensor(2.0)).item(), -2.0)
-        finally:
-            restore()
-        self.assertIs(self.module.a.__code__, original)
-
     def test_validate_all_layouts_before_first_probe(self):
-        plan = Plan(
-            level=self.plan.level,
-            rerun=self.plan.rerun,
-            functions=tuple(
-                FunctionPlan(
-                    function=op.key, level=self.plan.level, stages={Stage.GRAPHS: ()}
-                )
-                for op in self.discovered.operators
-            ),
-        )
+        plan = graph_plan("example.py::a", "example.py::b")
         calls = {
             "example.py::a": (SimpleNamespace(launches=(1, 2), layout=(1, 1)),),
             "example.py::b": (SimpleNamespace(launches=(3,), layout=(1, 2)),),
@@ -195,8 +166,10 @@ class TestOperatorDiscovery(CustomTestCase):
                     self.discovered.prepare(self.plan, text, self.registry)
                 probe.assert_not_called()
 
-    def test_eager_reference_and_alias_compensation(self):
+    def test_probe_is_not_a_live_source_call(self):
+        self.module.__file__ = "/pkg/example.py"
         alias = self.module.a
+        original = alias.__code__
         x = torch.tensor([2.0, -3.0])
         with patch.object(discovery, "prepare_operator") as probe:
             _, activate, restore = self.discovered.prepare(
@@ -204,16 +177,23 @@ class TestOperatorDiscovery(CustomTestCase):
             )
         y = torch.empty_like(x)
         probe.call_args.args[1](x, out=(y,))
-        self.assertTrue(torch.equal(y, probe.call_args.kwargs["region_reference"](x)))
+        reference = probe.call_args.kwargs["region_reference"]
+        # A private canary must not be recorded as a serving call.
+        self.assertFalse(reference.__code__.co_filename.startswith("/pkg/"))
+        self.assertIs(alias.__code__, original)
+        self.assertTrue(torch.equal(y, -x))
+        self.assertTrue(torch.equal(y, reference(x)))
         self.assertTrue(torch.equal(alias(x), x.abs()))
         self.nodes[0].func = 99
         with self.assertRaisesRegex(GraphUpdateRefused, "graph changed"):
             activate()
         self.nodes[0].func = 42
         activate()
+        self.assertEqual(alias.__code__.co_filename, self.module.__file__)
+        self.assertEqual(alias.__code__.co_qualname, "a")
         self.assertTrue(torch.equal(alias(x), -x))
         restore()
-        self.assertTrue(torch.equal(alias(x), x.abs()))
+        self.assertIs(alias.__code__, original)
         self.module.a = self.module.b
         with self.assertRaisesRegex(GraphUpdateRefused, "binding"):
             activate()
@@ -318,16 +298,7 @@ class TestOperatorDiscovery(CustomTestCase):
         modules = [self.module, other]
         paths = ("example.py", "other.py")
         changes = [FileChange(path=p, old=SRC, new=NEW) for p in paths]
-        plan = Plan(
-            level=self.plan.level,
-            rerun=self.plan.rerun,
-            functions=tuple(
-                FunctionPlan(
-                    function=f"{p}::a", level=self.plan.level, stages={Stage.GRAPHS: ()}
-                )
-                for p in paths
-            ),
-        )
+        plan = graph_plan(*(f"{p}::a" for p in paths))
         second = discovery.DiscoveredModule.scan(other, SRC).operators[0]
         self.entry.observed_operators[second.key] = second.observation()
         self.entry.sites.append(
@@ -350,3 +321,7 @@ class TestOperatorDiscovery(CustomTestCase):
             self.assertIs(self.module.a.__code__, old)
             self.assertIs(self.entry.observed_operators[self.op.key][1], old)
             transaction.call_args.kwargs["restore"]()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -109,6 +109,15 @@ class TritonCapture:
             self.incomplete.add(MOE_MODULE)
 
 
+def pin_launches(owners):
+    """Retain the compiled objects behind captured CUfunctions through rollback."""
+
+    def pin(jit, compiled, args, kwargs):
+        owners[int(compiled.function)] = compiled
+
+    return observe_launches(pin)
+
+
 @contextlib.contextmanager
 def observe_launches(record):
     """Chain the provenance hook during a rank's serialized capture scope only."""

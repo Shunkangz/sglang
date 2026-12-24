@@ -23,7 +23,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     KernelCommunication,
     RegionSwap,
 )
-from sglang.srt.live_update.cuda_graph.triton_capture import observe_launches
+from sglang.srt.live_update.cuda_graph.triton_capture import pin_launches
 
 
 def _inventory(key, entries, expected, device):
@@ -165,12 +165,9 @@ def prepare_domain_operator(
     device = torch.cuda.current_device()
     owners = {}
 
-    def pin(jit, compiled, args, kwargs):
-        owners[int(compiled.function)] = compiled
-
     try:
         signatures, unique = _inventory(key, registry.entries(), expected, device)
-        with torch.no_grad(), registry.suspended(), observe_launches(pin):
+        with torch.no_grad(), registry.suspended(), pin_launches(owners):
             samples = []
             for signature, domain in unique.items():
                 for phase in (1, 8):

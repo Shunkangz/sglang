@@ -16,6 +16,13 @@ from sglang.srt.live_update.plan import Level, Plan
 from sglang.srt.live_update.recorder import Stage
 
 FACTORY = "srt/model_executor/model_runner_components/attention_backend_setup.py"
+_FACTORY_MODULE = "sglang." + FACTORY[:-3].replace("/", ".")
+_BATCH_VIEWS = {
+    "cache_seqlens_int32": "cache_seqlens",
+    "cu_seqlens_q": "cu_seqlens_q",
+    "cu_seqlens_k": "cu_seqlens_k",
+    "page_table": "page_table",
+}
 _BUILD = "build_attention_backends"
 _DEVICE = ast.dump(ast.parse("model_runner.device", mode="eval").body)
 REFRESH = Plan(level=Level.MODEL_FORWARD, rerun=(Stage.BACKENDS, Stage.GRAPHS))
@@ -142,8 +149,7 @@ class BackendLease:
             type(meta) is not dict
             or any(type(k) not in (int, str) for k in meta)
             or not any(type(k) is int for k in meta)
-            or not {"cache_seqlens", "cu_seqlens_q", "cu_seqlens_k", "page_table"}
-            <= meta.keys()
+            or not all(key in meta for key in _BATCH_VIEWS.values())
         ):
             return None
         owners = [backend, runner.decode_cuda_graph_runner, meta]
@@ -158,12 +164,7 @@ class BackendLease:
         for bs in sorted(k for k in meta if type(k) is int):
             batch = meta[bs]
             owners.append(batch)
-            for field in (
-                "cache_seqlens_int32",
-                "cu_seqlens_q",
-                "cu_seqlens_k",
-                "page_table",
-            ):
+            for field in _BATCH_VIEWS:
                 tensors[f"{bs}:{field}"] = getattr(batch, field, None)
             if getattr(batch, "scheduler_metadata", None) is not None:
                 tensors[f"{bs}:scheduler"] = batch.scheduler_metadata
@@ -226,7 +227,7 @@ class BackendReuse:
     def prepare(cls, runner, plan, old, new):
         if not equivalent_factory(plan, old, new):
             return None
-        module = sys.modules.get("sglang." + FACTORY[:-3].replace("/", "."))
+        module = sys.modules.get(_FACTORY_MODULE)
         fn = vars(module).get(_BUILD) if module is not None else None
         if not isinstance(fn, FunctionType) or fn.__globals__ is not vars(module):
             return None
@@ -252,7 +253,7 @@ class BackendReuse:
         return cls(runner, lease, fn, fn.__code__, codes[1])
 
     def verify(self, *, installed):
-        module = sys.modules.get("sglang." + FACTORY[:-3].replace("/", "."))
+        module = sys.modules.get(_FACTORY_MODULE)
         if (
             module is None
             or vars(module).get(_BUILD) is not self.factory
@@ -402,15 +403,8 @@ def _capture_graphs(decode, backend, owners, tensors, layout):
             # Reject additional caches, nested metadata or unknown tensor fields.
             if field == "scheduler_metadata":
                 parent = backend._sched_meta_buf
-            elif field in (
-                "cache_seqlens_int32",
-                "cu_seqlens_q",
-                "cu_seqlens_k",
-                "page_table",
-            ):
-                parent = meta[
-                    "cache_seqlens" if field == "cache_seqlens_int32" else field
-                ]
+            elif field in _BATCH_VIEWS:
+                parent = meta[_BATCH_VIEWS[field]]
             else:
                 return False
             if (

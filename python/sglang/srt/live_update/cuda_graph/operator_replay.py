@@ -30,7 +30,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     OpSwap,
     RegionSwap,
 )
-from sglang.srt.live_update.cuda_graph.triton_capture import observe_launches
+from sglang.srt.live_update.cuda_graph.triton_capture import pin_launches
 
 _LOCAL = KernelCommunication.LOCAL
 
@@ -208,15 +208,19 @@ def observed_sites(op, entries):
 
 
 def _unique_sites(op, entries):
+    """Count every call but keep only one complete argument list per layout."""
     if isinstance(op, TensorRegion):
         raise GraphUpdateRefused("tensor regions require provider samples")
     unique = {}
     count = 0
     for _, site in observed_sites(op, entries):
-        key = dense_layout((*site.args, *site.kwargs.get("out", ())), op.output)
-        unique.setdefault(key, site.args)
+        out = site.kwargs.get("out", ())
+        if op.output is None and len(out) != 1:
+            raise GraphUpdateRefused("expected one dense region output")
+        args = (*site.args, *out)
+        unique.setdefault(dense_layout(args, op.output), args)
         count += 1
-    return count, unique.values()
+    return count, unique
 
 
 def prepare_operator(
@@ -247,21 +251,19 @@ def prepare_operator(
     )
     owners = {}
 
-    def pin(jit, compiled, args, kwargs):
-        owners[int(compiled.function)] = compiled
-
     # Triton can unload the previous private module on Python GC, outside
     # GraphStep's explicit unload path. A recycled CUfunction may have a
     # different parameter count. Never copy kernelParams using a prior ABI.
     driver.forget_functions()
-    with torch.no_grad(), observe_launches(pin):
+    with torch.no_grad(), pin_launches(owners):
         if op.output is None:
             reference = op.fn if region_reference is None else region_reference
             _require_local(_LOCAL, reference)
             samples = []
-            for layout in layouts:
+            for layout in layouts.values():
                 for seed in (17, 73):
-                    args = _scratch(layout, seed)
+                    # The last slot is the destination, not an eager input.
+                    args = _scratch(layout[:-1], seed)
                     old = reference(*args)
                     if not isinstance(old, torch.Tensor):
                         raise GraphUpdateRefused("expected tensor reference")
@@ -284,7 +286,7 @@ def prepare_operator(
             if tolerance is not None:
                 raise GraphUpdateRefused("stage canaries must be exact")
             pairs = []
-            for layout in layouts:
+            for layout in layouts.values():
                 for seed in (17, 73):
                     args = _scratch(layout, seed)
                     reference = None

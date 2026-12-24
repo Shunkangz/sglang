@@ -317,64 +317,6 @@ def _gate_body(fn):
     return match
 
 
-def pointwise_chain(fn):
-    """Recognize a complete stateless launcher, not a suffix with hidden work."""
-    args = fn.args
-    if (
-        fn.decorator_list
-        or args.defaults
-        or args.kwonlyargs
-        or args.vararg
-        or args.kwarg
-        or len(fn.body) != 1
-        or not isinstance(fn.body[0], ast.Return)
-    ):
-        return None
-    names = [a.arg for a in (*args.posonlyargs, *args.args)]
-    expr = fn.body[0].value
-    suffix = []
-    while len(suffix) < _LIMIT:
-        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.USub):
-            suffix.append("neg")
-            expr = expr.operand
-        elif (
-            isinstance(expr, ast.Call)
-            and isinstance(expr.func, ast.Attribute)
-            and expr.func.attr in _UNARY
-            and not expr.args
-            and not expr.keywords
-        ):
-            suffix.append(expr.func.attr)
-            expr = expr.func.value
-        else:
-            break
-    if isinstance(expr, ast.Name) and names == [expr.id] and suffix:
-        return tuple(reversed(suffix))
-    if len(suffix) == _LIMIT:
-        return None
-    if isinstance(expr, ast.BinOp):
-        op = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul"}.get(type(expr.op))
-        left, right = expr.left, expr.right
-    elif (
-        isinstance(expr, ast.Call)
-        and isinstance(expr.func, ast.Attribute)
-        and len(expr.args) == 1
-        and not expr.keywords
-    ):
-        op = expr.func.attr
-        left, right = expr.func.value, expr.args[0]
-    else:
-        return None
-    if (
-        op in _BINARY
-        and isinstance(left, ast.Name)
-        and isinstance(right, ast.Name)
-        and names == [left.id, right.id]
-    ):
-        return (op, *reversed(suffix))
-    return None
-
-
 def _launchers(names):
     first = getattr(torch.Tensor, names[0])
     write = _BINARY[names[0]] if names[0] in _BINARY else _UNARY[names[0]]
