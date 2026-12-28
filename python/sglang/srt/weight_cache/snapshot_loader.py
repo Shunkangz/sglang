@@ -21,7 +21,6 @@ import uuid
 from abc import ABC, abstractmethod
 from bisect import bisect_left
 from collections.abc import Sequence
-from contextlib import ExitStack
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -59,7 +58,6 @@ from sglang.srt.weight_cache.coordinator import (
     decode_payloads,
     sync_ranks,
 )
-from sglang.srt.weight_cache.named_tensor import NamedTensorReader
 from sglang.srt.weight_cache.schema import LoadSpec, SnapshotManifest, StorageMeta
 from sglang.srt.weight_cache.transport import VmmWeightStorage, WeightTransport
 from sglang.srt.weight_cache.utils import (
@@ -106,9 +104,11 @@ class WeightsOrigin(enum.Enum):
     """Where one rank's weights came from. Whether a snapshot's storages were
     copied or mapped is the transport's concern; see shares_weights."""
 
-    NAMED_TENSORS = "named_tensors"
     RAW = "raw"  # loaded from the checkpoint
     SNAPSHOT = "snapshot"  # installed from a snapshot
+
+
+_LEADER_PROBE = b"leader"
 
 
 class PreLoadAgree(
@@ -122,7 +122,7 @@ class PreLoadAgree(
     fallback_format: tuple[str, str]
     # The same order and same-destination shortcut must apply on every rank.
     sources: tuple[tuple[str, bool], ...]
-    probe_key: Optional[bytes] = b""
+    probe_key: Optional[bytes] = _LEADER_PROBE
 
 
 class SelectedVersion(
@@ -264,21 +264,11 @@ class SnapshotSource(_SnapshotBackend):
     It cannot interrupt an in-flight marker read or manifest lookup.
     """
 
-    def probe(
-        self,
-        *,
-        model_config: ModelConfig,
-        device_config: DeviceConfig,
-        get_spec: Callable[[], LoadSpec],
-        collective: bool,
-    ) -> bytes | NamedTensorReader | None:
-        """Optional rank-local discovery before reading a shared marker.
-
-        Return a rank-independent agreement key, or None for local absence.
-        Local daemons may serve named tensors instead of a snapshot. No rank
-        may request handles before agreement on a collective load.
+    def probe(self, *, device_config: DeviceConfig) -> Optional[bytes]:
+        """None (absent) and b"" (empty) are distinct unanimous misses.
+        Nonempty keys must agree before using the leader's commit marker.
         """
-        return b""
+        return _LEADER_PROBE
 
     def on_loaded(self, *, manifest: SnapshotManifest) -> None:
         """Observe successful installation, e.g. to monitor a local owner."""
@@ -626,87 +616,55 @@ class SnapshotLoader(BaseModelLoader):
         model_config: ModelConfig,
         device_config: DeviceConfig,
         group: Optional[GroupCoordinator],
-    ) -> (
-        tuple[
-            Optional[LoadSpec],
-            Optional[str],
-            Optional[SnapshotManifest],
-            Optional[SnapshotSource],
-        ]
-        | NamedTensorReader
-    ):
+    ) -> tuple[
+        Optional[LoadSpec],
+        Optional[str],
+        Optional[SnapshotManifest],
+        Optional[SnapshotSource],
+    ]:
         """Pin one spec across sources. An absent daemon alone needs no fingerprint."""
-        spec = None
+        spec = self._owner_spec
         raw_only = None
         leader = group is None or group.rank_in_group == 0
 
-        def get_spec() -> LoadSpec:
-            nonlocal spec, raw_only
-            if spec is None:
-                spec = self._owner_spec or self._build_spec(model_config, device_config)
-                raw_only = snapshot_support(spec)
-                # Legacy ModelOpt requests may share an unquantized checkpoint's spec.
-                if raw_only is None and (
-                    getattr(model_config, "modelopt_quant", None)
-                    or getattr(self.load_config.modelopt_config, "quant", None)
-                ):
-                    raw_only = "ModelOpt quantization requires a raw load"
-            return spec
-
-        # Even an owner with no sources votes before entering the raw loader.
+        # A publisher without sources starts at the checkpoint. A clean local
+        # miss alone needs no fingerprint of a potentially unsupported layout.
         for source in self.sources or (None,):
             version = None
-            with ExitStack() as rejected:
-                try:
-                    probe = b""
-                    if source is not None:
-                        probe = source.probe(
-                            model_config=model_config,
-                            device_config=device_config,
-                            get_spec=get_spec,
-                            collective=_shares_marker(group),
-                        )
-                    named = isinstance(probe, NamedTensorReader)
-                    if named:
-                        # A protocol-v2 single-rank reply already carries handles.
-                        rejected.callback(probe.close)
-                    if probe is not None or self.publisher is not None:
-                        get_spec()
-                    if named and self.publisher is not None:
-                        raise ValueError(
-                            "Named tensors cannot be republished as a validated snapshot"
-                        )
-                    agree = self._preload_agreement(
-                        spec=spec,
-                        raw_only=raw_only,
-                        probe_key=probe.agreement_key if named else probe,
-                    )
-                    if (
-                        leader
-                        and source is not None
-                        and isinstance(probe, bytes)
-                        and raw_only is None
-                    ):
-                        version = self._read_committed_version(
-                            source=source,
-                            spec=spec,
-                            shared_marker=_shares_marker(group),
-                        )
-                except Exception as exc:
-                    if _shares_marker(group):
-                        self._sync(group=group, message=RankMessage(error=repr(exc)))
-                    raise
-
-                _, selected = self._sync_payload(
-                    group=group,
-                    payload_type=SelectedVersion,
-                    agree=agree,
-                    payload=SelectedVersion(version=version),
-                    leader_only=True,
+            try:
+                probe = (
+                    source.probe(device_config=device_config)
+                    if source is not None
+                    else _LEADER_PROBE
                 )
-                if named:
-                    rejected.pop_all()
-                    return probe
+                if spec is None and (probe or self.publisher is not None):
+                    spec = self._build_spec(model_config, device_config)
+                if spec is not None:
+                    raw_only = snapshot_support(spec)
+                    if raw_only is None and (
+                        getattr(model_config, "modelopt_quant", None)
+                        or getattr(self.load_config.modelopt_config, "quant", None)
+                    ):
+                        raw_only = "ModelOpt quantization requires a raw load"
+                agree = self._preload_agreement(
+                    spec=spec, raw_only=raw_only, probe_key=probe
+                )
+                if leader and source is not None and probe and raw_only is None:
+                    version = self._read_committed_version(
+                        source=source, spec=spec, shared_marker=_shares_marker(group)
+                    )
+            except Exception as exc:
+                if _shares_marker(group):
+                    self._sync(group=group, message=RankMessage(error=repr(exc)))
+                raise
+
+            _, selected = self._sync_payload(
+                group=group,
+                payload_type=SelectedVersion,
+                agree=agree,
+                payload=SelectedVersion(version=version),
+                leader_only=True,
+            )
             version = selected[0].version
             if source is not None and version is not None:
                 manifest = self._lookup_manifest(
@@ -848,17 +806,9 @@ class SnapshotLoader(BaseModelLoader):
         self._reset_load_state()
         group = resolve_load_group(self.load_config.load_group)
 
-        selected = self._select_snapshot(
+        spec, raw_only, manifest, source = self._select_snapshot(
             model_config=model_config, device_config=device_config, group=group
         )
-        if isinstance(selected, NamedTensorReader):
-            model, self.preloaded_weights_bytes = selected.install(
-                model_config=model_config, group=group
-            )
-            self.origin = WeightsOrigin.NAMED_TENSORS
-            self.has_shared_weights = True
-            return model
-        spec, raw_only, manifest, source = selected
         skeleton = (
             self._prepare_skeleton(
                 model_config=model_config, manifest=manifest, spec=spec, group=group

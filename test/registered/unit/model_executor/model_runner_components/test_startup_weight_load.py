@@ -556,6 +556,32 @@ class TestLoadSync(CustomTestCase):
                 ):
                     check()
 
+    def test_preflight_rejects_mixed_checkpoint_and_snapshot_routes(self):
+        """The same IPC settings can resolve to different loaders on each rank."""
+        group = Mock(world_size=2, ranks=[0, 1])
+        config = LoadConfig(
+            load_group=group,
+            load_format=LoadFormat.IPC_CACHE,
+            weight_cache_mode="client",
+        )
+        model = _make_model_config(is_draft_model=False, revision="v1")
+        with (
+            patch.object(torch.distributed, "get_backend", return_value="gloo"),
+            patch.object(torch.distributed, "monitored_barrier"),
+            patch.object(
+                load_model_utils.current_platform, "is_cuda", return_value=True
+            ),
+        ):
+            group.all_gather_object.side_effect = lambda local: [local, local]
+            load_model_utils.sync_before_load(model_config=model, load_config=config)
+            raw = group.all_gather_object.call_args.args[0]
+            group.all_gather_object.side_effect = lambda local: [raw, local]
+            model.hf_config.architectures = ["Qwen3ForCausalLM"]
+            with self.assertRaisesRegex(RuntimeError, "conflicting agreement"):
+                load_model_utils.sync_before_load(
+                    model_config=model, load_config=config
+                )
+
     def test_preflight_compares_requested_checkpoints_across_cache_roots(self):
         """The same ModelScope repo can resolve to different local directories."""
         group = Mock(world_size=2, ranks=[0, 1])

@@ -27,7 +27,7 @@ from sglang.srt.debug_utils.tensor_dump_forward_hook import (
 )
 from sglang.srt.distributed.parallel_state import monkey_patch_vllm_parallel_state
 from sglang.srt.layers.radix_attention import RadixAttention
-from sglang.srt.model_loader.loader import get_model_loader
+from sglang.srt.model_loader.loader import get_model_loader, use_local_snapshot
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_context,
@@ -156,6 +156,7 @@ def sync_before_load(*, model_config: ModelConfig, load_config: LoadConfig) -> N
             load_format_identity(load_config.fallback_load_format),
             load_config.remote_instance_weight_loader_backend,
             load_config.weight_cache_mode,
+            load_config.weight_cache_transport,
             get_model().is_startup_weight_load_overlap,
             draft,
             load_config.draft_model_idx,
@@ -166,7 +167,8 @@ def sync_before_load(*, model_config: ModelConfig, load_config: LoadConfig) -> N
         )
         # Keep paths and remote URLs out of the gathered report.
         digest = hashlib.sha256(msgspec.msgpack.encode(identity)).hexdigest()
-        message = RankMessage(agree=f"load settings {digest}".encode())
+        route = "snapshot" if use_local_snapshot(load_config, model_config) else "raw"
+        message = RankMessage(agree=f"{route} load settings {digest}".encode())
     except Exception as exc:
         message = RankMessage(error=repr(exc))
     # No weights have moved yet. A missing peer here need not wait out the

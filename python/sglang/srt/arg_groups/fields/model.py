@@ -508,12 +508,12 @@ class Model(msgspec.Struct):
         str,
         Arg(
             help="Weight cache mode. 'off': normal disk loading. "
-            "'daemon': launch weight cache daemon (holds weights in GPU memory). "
+            "'daemon': launch a daemon and require an eligible local VMM snapshot. "
             "Engine-spawned daemons are co-terminal with the engine and do NOT "
             "persist across restarts, so this alone does not speed up restart "
             "(the first start is slower). For fast recovery, run the standalone "
             "daemon (python -m sglang.srt.weight_cache.daemon) and connect with "
-            "'client'. 'client': connect to existing daemon and load via IPC.",
+            "'client'. 'client': try the local daemon with checkpoint fallback.",
             choices=["off", "daemon", "client"],
         ),
     ] = "off"
@@ -534,14 +534,9 @@ class Model(msgspec.Struct):
     weight_cache_transport: A[
         str,
         Arg(
-            help="How the weight cache daemon shares weights with engines: "
-            "'torch_ipc' (CUDA IPC handles; the engine dies with the daemon) or "
-            "'vmm_fd' (CUDA or HIP VMM allocations passed as file descriptors; the "
-            "engine maps them at addresses it reserves and keeps them if the "
-            "daemon exits). The daemon's setting picks the transport, and "
-            "'auto' means torch_ipc there for now. On an engine, 'auto' accepts "
-            "whatever the daemon serves, while 'torch_ipc' or 'vmm_fd' refuses "
-            "a daemon serving the other.",
+            help="Use 'auto' or 'vmm_fd' to share eligible snapshots via CUDA VMM. "
+            "Unsupported configurations and the legacy 'torch_ipc' setting "
+            "use the checkpoint loader in client mode and fail in daemon mode.",
             choices=["auto", "torch_ipc", "vmm_fd"],
         ),
     ] = "auto"
