@@ -11,6 +11,7 @@ from typing import List, Optional
 import torch
 import torch.nn as nn
 
+from sglang.srt.environ import envs
 from sglang.srt.model_loader.loader import _initialize_model
 from sglang.srt.model_loader.utils import set_default_torch_dtype
 
@@ -52,6 +53,10 @@ def start_daemon_liveness_watchdog(
     With ``fatal=False`` (vmm_fd, whose mappings keep the weights valid)
     the thread only logs that the daemon exited and stops.
     """
+    if envs.SGLANG_LIVE_UPDATE_WEIGHT_GEN.get():
+        from sglang_live_update.recorder import record_weight_peer
+
+        record_weight_peer(daemon_pid)
     if not daemon_pid or daemon_pid <= 0:
         logger.warning(
             "[weight_cache] Daemon did not report a PID; skipping the "

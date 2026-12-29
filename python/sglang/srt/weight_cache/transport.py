@@ -16,6 +16,7 @@ from typing import Any, Dict, List, MutableMapping, Optional, Sequence, Tuple
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import MultiprocessingSerializer, is_hip, is_npu
 from sglang.srt.utils.device import tensor_from_pointer
@@ -749,5 +750,9 @@ def get_client_transport_backend(name: Optional[str]) -> WeightCacheTransportBac
     if name in (None, "", TORCH_IPC_BACKEND):
         return TorchIpcTransportBackend()
     if name == VMM_FD_BACKEND:
+        if envs.SGLANG_LIVE_UPDATE_PKG_ROOT.get():
+            return VmmFdTransportBackend(
+                storage=VmmWeightStorage(read_only_cuda_imports=True)
+            )
         return VmmFdTransportBackend()
     raise RuntimeError(f"Unknown weight cache transport backend {name!r}")
