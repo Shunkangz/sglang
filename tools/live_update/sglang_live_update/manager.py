@@ -21,7 +21,9 @@ from sglang_live_update.plan import (
     evaluate_apply_policy,
 )
 from sglang_live_update.plan import plan as make_plan
-from sglang_live_update.plan import undo_covered
+from sglang_live_update.plan import (
+    undo_covered,
+)
 from sglang_live_update.source_tree import (
     InvalidSourcePathError,
     SourceRollbackFailedError,

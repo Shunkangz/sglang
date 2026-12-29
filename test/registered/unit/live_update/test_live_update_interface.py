@@ -11,6 +11,8 @@ from sglang.srt.live_update.lifecycle import (
     LOAD_MODEL_UTILS,
     LOADER,
     SCHED,
+    STAGE_LEVEL,
+    Level,
     ProcessRole,
     Stage,
 )
@@ -21,7 +23,7 @@ from sglang.srt.live_update.manager import (
     RankStep,
     RankStepReply,
 )
-from sglang.srt.live_update.plan import STAGE_LEVEL, FunctionPlan, Level, Plan
+from sglang.srt.live_update.plan import FunctionPlan, Plan
 from sglang.srt.live_update.recorder import StageRecord
 from sglang.srt.live_update.stage_checks import check_stage_markers
 from sglang.test.ci.ci_register import register_cpu_ci
