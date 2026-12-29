@@ -697,7 +697,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
 
     def test_snapshot_lookup_rejects_invalid_metadata_before_construction(self):
         from sglang.srt.weight_cache.schema import SnapshotManifest
-        from sglang.srt.weight_cache.snapshot_loader import SnapshotLoader
+        from sglang.srt.weight_cache.snapshot_loader import WeightSnapshotLoader
 
         publisher = self.daemon.publisher = LocalDaemonPublisher(mock.Mock())
         with (
@@ -706,7 +706,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
                 "sglang.srt.weight_cache.sources.local_daemon.vmm_snapshot_support",
                 return_value=None,
             ),
-            mock.patch.object(SnapshotLoader, "_build_skeleton") as build,
+            mock.patch.object(WeightSnapshotLoader, "_build_skeleton") as build,
             mock.patch.object(loader, "_load_raw") as fallback,
         ):
             self.assertNotIn(
@@ -828,7 +828,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
             ),
             mock.patch.object(DefaultModelLoader, "load_weights", side_effect=load),
             mock.patch.object(
-                snapshot_loader.SnapshotLoader,
+                snapshot_loader.WeightSnapshotLoader,
                 "_build_skeleton",
                 side_effect=lambda _: build().to("meta"),
             ),
@@ -841,7 +841,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
         ):
             group.rank_in_group = 0
             publisher = LocalDaemonPublisher(VmmTransport(storage))
-            owner = snapshot_loader.SnapshotLoader(
+            owner = snapshot_loader.WeightSnapshotLoader(
                 LoadConfig(load_group=None),
                 publisher=publisher,
                 spec=spec,
@@ -1589,12 +1589,12 @@ class TestOwnerPreparesTheConfigLikeTheEngine(CustomTestCase):
 class TestLocalSnapshotDispatch(CustomTestCase):
     def test_only_eligible_vmm_requests_use_the_snapshot_loader(self):
         from sglang.srt.weight_cache import config
-        from sglang.srt.weight_cache.snapshot_loader import SnapshotLoader
+        from sglang.srt.weight_cache.snapshot_loader import WeightSnapshotLoader
 
         with mock.patch.object(config.current_platform, "is_cuda", return_value=True):
             for backend, arch, dtype, loader_type in (
-                ("auto", "Qwen3ForCausalLM", torch.bfloat16, SnapshotLoader),
-                ("vmm_fd", "Qwen3ForCausalLM", torch.bfloat16, SnapshotLoader),
+                ("auto", "Qwen3ForCausalLM", torch.bfloat16, WeightSnapshotLoader),
+                ("vmm_fd", "Qwen3ForCausalLM", torch.bfloat16, WeightSnapshotLoader),
                 ("torch_ipc", "Qwen3ForCausalLM", torch.bfloat16, DefaultModelLoader),
                 ("auto", "Qwen3ForCausalLM", torch.float16, DefaultModelLoader),
                 ("vmm_fd", "Qwen3MoeForCausalLM", torch.bfloat16, DefaultModelLoader),
@@ -1617,7 +1617,7 @@ class TestLocalSnapshotDispatch(CustomTestCase):
                     )
                     loader = get_model_loader(cfg, model)
                     self.assertIs(type(loader), loader_type)
-                    if loader_type is SnapshotLoader:
+                    if loader_type is WeightSnapshotLoader:
                         self.assertIsInstance(loader.sources[0], LocalDaemonSource)
                     else:
                         self.assertEqual(

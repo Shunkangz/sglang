@@ -384,7 +384,7 @@ class WeightCacheDaemon:
         from sglang.srt.configs.device_config import DeviceConfig
         from sglang.srt.model_loader.loader import resolve_model_shared_experts
 
-        from .snapshot_loader import SnapshotLoader
+        from .snapshot_loader import WeightSnapshotLoader
 
         current_platform.empty_cache()
         load_config = self.load_config
@@ -397,7 +397,7 @@ class WeightCacheDaemon:
 
         # No runner selects this model's values: bind its layout for the build.
         shared_experts = resolve_model_shared_experts(model_config, load_config)
-        loader = SnapshotLoader(load_config, publisher=self.publisher, spec=spec)
+        loader = WeightSnapshotLoader(load_config, publisher=self.publisher, spec=spec)
         with get_model().override(shared_experts=shared_experts):
             self.publisher.model = loader.load_model(
                 model_config=model_config,

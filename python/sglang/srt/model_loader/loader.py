@@ -4775,10 +4775,12 @@ def get_model_loader(
     """Get a model loader based on the load format."""
 
     if use_local_snapshot(load_config, model_config):
-        from sglang.srt.weight_cache.snapshot_loader import SnapshotLoader
+        from sglang.srt.weight_cache.snapshot_loader import WeightSnapshotLoader
         from sglang.srt.weight_cache.sources.local_daemon import LocalDaemonSource
 
-        return SnapshotLoader(load_config, sources=(LocalDaemonSource(load_config),))
+        return WeightSnapshotLoader(
+            load_config, sources=(LocalDaemonSource(load_config),)
+        )
 
     if load_config.load_format == LoadFormat.IPC_CACHE:
         load_config = dataclasses.replace(

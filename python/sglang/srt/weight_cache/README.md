@@ -6,14 +6,14 @@ A **snapshot** captures the already post-processed state of one rank after raw c
 
 ## Snapshot sources, publishers and transports
 
-[`SnapshotLoader`](snapshot_loader.py) coordinates source selection, installation,
+[`WeightSnapshotLoader`](snapshot_loader.py) coordinates source selection, installation,
 validation and optional publication across ranks. Each source discovers a
 committed snapshot and supplies the transport for that read. The publisher
 chooses its own export transport. Adding a source or transport should not
 require a new model loader.
 
 ```text
-SnapshotLoader
+WeightSnapshotLoader
 ├── SnapshotSource
 │   ├── LocalDaemonSource
 │   ├── PeerSource           (future)
@@ -33,7 +33,7 @@ a future owner with a peer and a persistent store could also write back a
 validated peer hit to the store.
 
 ```python
-loader = SnapshotLoader(load_config, sources=[peer, store], publisher=store)
+loader = WeightSnapshotLoader(load_config, sources=[peer, store], publisher=store)
 model = loader.load_model(model_config=model_config, device_config=device_config)
 # Before any mutation, persist the validated weights if needed.
 manifest = loader.publish_snapshot()
@@ -360,7 +360,7 @@ transport handles the bytes independently of how the provider discovers a
 version.
 
 With `--weight-cache-transport auto` or `vmm_fd`, eligible unquantized CUDA
-BF16 Qwen3 loads use `SnapshotLoader` with the local daemon as a source.
+BF16 Qwen3 loads use `WeightSnapshotLoader` with the local daemon as a source.
 VMM is the only implemented snapshot transport. In client mode, unsupported
 requests and the legacy `torch_ipc` preference use the configured checkpoint
 loader. Daemon mode refuses these requests. Named-tensor IPC is no longer
