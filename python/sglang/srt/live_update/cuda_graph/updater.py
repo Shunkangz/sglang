@@ -267,6 +267,8 @@ class CudaGraphUpdater:
         compact: bool = False,
         costs: Optional[GraphCosts] = None,
     ) -> GraphPlan:
+        if costs is not None:
+            costs.current = None
         inventory = self.inventory(swaps or (), op_swaps, edits, region_swaps)
         gp = plan_graph_update(
             plan=plan,

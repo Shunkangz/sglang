@@ -163,10 +163,13 @@ class GraphStep:
         tp_group=None,
     ) -> GraphPlan:
         """Apply any local cost veto before agree(), never after the ranks have voted."""
-        if costs is not None and torch.distributed.is_initialized():
-            # Never let a single-rank calibration veto an update for the group.
-            # No collective here: ranks can have different eligible workloads.
-            if costs.tp_size != torch.distributed.get_world_size(group=tp_group):
+        if costs is not None:
+            tp_size = (
+                torch.distributed.get_world_size(group=tp_group)
+                if torch.distributed.is_initialized()
+                else 1
+            )
+            if costs.tp_size != tp_size:
                 costs.current = None
                 costs = None
         self.graph_plan = self.updater.plan(
