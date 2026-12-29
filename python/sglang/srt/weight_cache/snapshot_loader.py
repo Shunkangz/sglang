@@ -90,7 +90,6 @@ class SnapshotLookupResult(NamedTuple):
 
     manifest: SnapshotManifest
     transport: WeightTransport
-    agreement_key: bytes = b""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -108,7 +107,7 @@ class WeightsOrigin(enum.Enum):
     SNAPSHOT = "snapshot"  # installed from a snapshot
 
 
-_LEADER_PROBE = b"leader"
+_LEADER_DISCOVERY = b"leader"
 
 
 class PreLoadAgree(
@@ -122,7 +121,7 @@ class PreLoadAgree(
     fallback_format: tuple[str, str]
     # The same order and same-destination shortcut must apply on every rank.
     sources: tuple[tuple[str, bool], ...]
-    probe_key: Optional[bytes] = _LEADER_PROBE
+    discovery_key: Optional[bytes] = _LEADER_DISCOVERY
 
 
 class SelectedVersion(
@@ -134,16 +133,11 @@ class SelectedVersion(
 
 
 class LookupStatus(
-    msgspec.Struct,
-    frozen=True,
-    kw_only=True,
-    forbid_unknown_fields=True,
-    omit_defaults=True,
+    msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True
 ):
     """Whether this rank found its shard of the leader's version."""
 
     found: bool
-    agreement_key: bytes = b""
 
 
 class LoadStatus(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
@@ -264,11 +258,11 @@ class SnapshotSource(_SnapshotBackend):
     It cannot interrupt an in-flight marker read or manifest lookup.
     """
 
-    def probe(self, *, device_config: DeviceConfig) -> Optional[bytes]:
+    def discover_publication(self, *, device_config: DeviceConfig) -> Optional[bytes]:
         """None (absent) and b"" (empty) are distinct unanimous misses.
         Nonempty keys must agree before using the leader's commit marker.
         """
-        return _LEADER_PROBE
+        return _LEADER_DISCOVERY
 
     def on_loaded(self, *, manifest: SnapshotManifest) -> None:
         """Observe successful installation, e.g. to monitor a local owner."""
@@ -338,6 +332,15 @@ class SnapshotPublisher(_SnapshotBackend):
         It may be preallocated, but must not serve any previous version.
         Rollback can close it even when staging fails before commit.
         """
+
+
+class SnapshotSelection(msgspec.Struct, frozen=True, kw_only=True):
+    """One load decision. A missing daemon can skip checkpoint fingerprinting."""
+
+    spec: Optional[LoadSpec] = None
+    raw_only_reason: Optional[str] = None
+    source: Optional[SnapshotSource] = None
+    manifest: Optional[SnapshotManifest] = None
 
 
 def _backend_id(backend: _SnapshotBackend) -> str:
@@ -527,7 +530,6 @@ class WeightSnapshotLoader(BaseModelLoader):
     ) -> Optional[SnapshotManifest]:
         """Agree on a hit before any rank enters model construction or fetch."""
         manifest, error = None, None
-        agreement_key = b""
         try:
             tag = spec.digest()
             found = self._retry_while_pending(
@@ -536,7 +538,7 @@ class WeightSnapshotLoader(BaseModelLoader):
                 )
             )
             if found is not None:
-                manifest, self._transport, agreement_key = found
+                manifest, self._transport = found
                 if manifest.version != version:
                     raise RuntimeError(
                         f"The source returned snapshot version {manifest.version}, "
@@ -555,13 +557,8 @@ class WeightSnapshotLoader(BaseModelLoader):
             payload_type=LookupStatus,
             error=error,
             agree=version.encode(),
-            payload=LookupStatus(
-                found=manifest is not None, agreement_key=agreement_key
-            ),
+            payload=LookupStatus(found=manifest is not None),
         )
-        if len({s.agreement_key for s in statuses if s.found}) > 1:
-            self.close()
-            raise RuntimeError("Snapshot ranks disagree on the source protocol")
         if not all(status.found for status in statuses):
             return None  # The collective fallback check releases any local hit.
         return manifest
@@ -591,7 +588,10 @@ class WeightSnapshotLoader(BaseModelLoader):
             draft_model_idx=self.load_config.draft_model_idx,
         )
 
-    def _preload_agreement(self, *, spec, raw_only, probe_key) -> PreLoadAgree:
+    def _preload_agreement(
+        self, *, selection: SnapshotSelection, discovery_key: Optional[bytes]
+    ) -> PreLoadAgree:
+        spec = selection.spec
         source_ids = tuple(_backend_id(s) for s in self.sources)
         if len(set(source_ids)) != len(source_ids):
             raise ValueError("Snapshot sources need distinct backend_id values")
@@ -599,7 +599,7 @@ class WeightSnapshotLoader(BaseModelLoader):
             group_spec_digest=spec.digest(include_rank=False)
             if spec is not None
             else "",
-            eligible=raw_only is None,
+            eligible=selection.raw_only_reason is None,
             publisher_id=_backend_id(self.publisher)
             if self.publisher is not None
             else None,
@@ -607,7 +607,81 @@ class WeightSnapshotLoader(BaseModelLoader):
             sources=tuple(
                 (key, s is self.publisher) for key, s in zip(source_ids, self.sources)
             ),
-            probe_key=probe_key,
+            discovery_key=discovery_key,
+        )
+
+    def _checkpoint_selection(
+        self, model_config: ModelConfig, device_config: DeviceConfig
+    ) -> SnapshotSelection:
+        spec = self._owner_spec or self._build_spec(model_config, device_config)
+        reason = snapshot_support(spec)
+        # ModelOpt requests can share an unquantized checkpoint's spec.
+        if reason is None and (
+            getattr(model_config, "modelopt_quant", None)
+            or getattr(self.load_config.modelopt_config, "quant", None)
+        ):
+            reason = "ModelOpt quantization requires a raw load"
+        return SnapshotSelection(spec=spec, raw_only_reason=reason)
+
+    def _discover_and_agree(
+        self,
+        *,
+        source: Optional[SnapshotSource],
+        selection: SnapshotSelection,
+        model_config: ModelConfig,
+        device_config: DeviceConfig,
+        group: Optional[GroupCoordinator],
+    ) -> tuple[SnapshotSelection, Optional[str]]:
+        """Agree on one source and the leader's version before looking up shards."""
+        try:
+            discovery_key = (
+                source.discover_publication(device_config=device_config)
+                if source is not None
+                else _LEADER_DISCOVERY
+            )
+            has_marker = bool(discovery_key)
+            if selection.spec is None and (has_marker or self.publisher is not None):
+                selection = self._checkpoint_selection(model_config, device_config)
+            agree = self._preload_agreement(
+                selection=selection, discovery_key=discovery_key
+            )
+            version = None
+            leader = group is None or group.rank_in_group == 0
+            if leader and source is not None and has_marker and agree.eligible:
+                version = self._read_committed_version(
+                    source=source,
+                    spec=selection.spec,
+                    shared_marker=_shares_marker(group),
+                )
+        except Exception as exc:
+            if _shares_marker(group):
+                self._sync(group=group, message=RankMessage(error=repr(exc)))
+            raise
+
+        _, versions = self._sync_payload(
+            group=group,
+            payload_type=SelectedVersion,
+            agree=agree,
+            payload=SelectedVersion(version=version),
+            leader_only=True,
+        )
+        return selection, versions[0].version
+
+    def _prepare_fallback(
+        self,
+        *,
+        source: Optional[SnapshotSource],
+        spec: Optional[LoadSpec],
+        device_config: DeviceConfig,
+        group: Optional[GroupCoordinator],
+    ) -> None:
+        def release_and_validate() -> None:
+            self.close()
+            if source is not None:
+                source.validate_fallback(spec=spec, device_config=device_config)
+
+        self._sync_call(
+            group=group, fn=release_and_validate, what="Snapshot fallback check failed"
         )
 
     def _select_snapshot(
@@ -616,76 +690,37 @@ class WeightSnapshotLoader(BaseModelLoader):
         model_config: ModelConfig,
         device_config: DeviceConfig,
         group: Optional[GroupCoordinator],
-    ) -> tuple[
-        Optional[LoadSpec],
-        Optional[str],
-        Optional[SnapshotManifest],
-        Optional[SnapshotSource],
-    ]:
-        """Pin one spec across sources. An absent daemon alone needs no fingerprint."""
-        spec = self._owner_spec
-        raw_only = None
-        leader = group is None or group.rank_in_group == 0
-
-        # A publisher without sources starts at the checkpoint. A clean local
-        # miss alone needs no fingerprint of a potentially unsupported layout.
+    ) -> SnapshotSelection:
+        """Try sources in caller order. Only a collective miss permits fallback."""
+        selection = SnapshotSelection()
+        # A publisher with no sources must also vote before entering the raw loader.
         for source in self.sources or (None,):
-            version = None
-            try:
-                probe = (
-                    source.probe(device_config=device_config)
-                    if source is not None
-                    else _LEADER_PROBE
-                )
-                if spec is None and (probe or self.publisher is not None):
-                    spec = self._build_spec(model_config, device_config)
-                if spec is not None:
-                    raw_only = snapshot_support(spec)
-                    if raw_only is None and (
-                        getattr(model_config, "modelopt_quant", None)
-                        or getattr(self.load_config.modelopt_config, "quant", None)
-                    ):
-                        raw_only = "ModelOpt quantization requires a raw load"
-                agree = self._preload_agreement(
-                    spec=spec, raw_only=raw_only, probe_key=probe
-                )
-                if leader and source is not None and probe and raw_only is None:
-                    version = self._read_committed_version(
-                        source=source, spec=spec, shared_marker=_shares_marker(group)
-                    )
-            except Exception as exc:
-                if _shares_marker(group):
-                    self._sync(group=group, message=RankMessage(error=repr(exc)))
-                raise
-
-            _, selected = self._sync_payload(
+            selection, version = self._discover_and_agree(
+                source=source,
+                selection=selection,
+                model_config=model_config,
+                device_config=device_config,
                 group=group,
-                payload_type=SelectedVersion,
-                agree=agree,
-                payload=SelectedVersion(version=version),
-                leader_only=True,
             )
-            version = selected[0].version
             if source is not None and version is not None:
                 manifest = self._lookup_manifest(
                     source=source,
-                    spec=spec,
+                    spec=selection.spec,
                     version=version,
                     device_config=device_config,
                     group=group,
                 )
                 if manifest is not None:
-                    return spec, None, manifest, source
-
-            def prepare_fallback():
-                self.close()
-                if source is not None:
-                    source.validate_fallback(spec=spec, device_config=device_config)
-
-            self._sync_call(
-                group=group, fn=prepare_fallback, what="Snapshot fallback check failed"
+                    return SnapshotSelection(
+                        spec=selection.spec, source=source, manifest=manifest
+                    )
+            self._prepare_fallback(
+                source=source,
+                spec=selection.spec,
+                device_config=device_config,
+                group=group,
             )
-        return spec, raw_only, None, None
+        return selection
 
     def _prepare_skeleton(
         self,
@@ -715,15 +750,15 @@ class WeightSnapshotLoader(BaseModelLoader):
         *,
         model_config: ModelConfig,
         device_config: DeviceConfig,
-        spec: Optional[LoadSpec],
-        raw_only: Optional[str],
-        manifest: Optional[SnapshotManifest],
+        selection: SnapshotSelection,
         skeleton: Optional[nn.Module],
-        source: Optional[SnapshotSource],
         group: Optional[GroupCoordinator],
     ) -> nn.Module:
         """Install the snapshot hit or run the fallback raw load, sync the
         outcome across ranks, and record the loader's post-load state."""
+        spec = selection.spec
+        manifest = selection.manifest
+        source = selection.source
         error: Optional[str] = None
         model: Optional[nn.Module] = None
         origin: Optional[WeightsOrigin] = None
@@ -737,7 +772,7 @@ class WeightSnapshotLoader(BaseModelLoader):
                 model_config=model_config,
                 device_config=device_config,
                 spec=spec,
-                raw_only=raw_only,
+                raw_only=selection.raw_only_reason,
             )
             origin = WeightsOrigin.RAW
         else:
@@ -805,25 +840,22 @@ class WeightSnapshotLoader(BaseModelLoader):
         """
         self._reset_load_state()
         group = resolve_load_group(self.load_config.load_group)
-
-        spec, raw_only, manifest, source = self._select_snapshot(
+        selection = self._select_snapshot(
             model_config=model_config, device_config=device_config, group=group
         )
-        skeleton = (
-            self._prepare_skeleton(
-                model_config=model_config, manifest=manifest, spec=spec, group=group
+        skeleton = None
+        if selection.manifest is not None:
+            skeleton = self._prepare_skeleton(
+                model_config=model_config,
+                manifest=selection.manifest,
+                spec=selection.spec,
+                group=group,
             )
-            if manifest is not None
-            else None
-        )
         return self._execute_load(
             model_config=model_config,
             device_config=device_config,
-            spec=spec,
-            raw_only=raw_only,
-            manifest=manifest,
+            selection=selection,
             skeleton=skeleton,
-            source=source,
             group=group,
         )
 

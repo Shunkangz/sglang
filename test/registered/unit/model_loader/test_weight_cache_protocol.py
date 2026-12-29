@@ -1088,7 +1088,9 @@ class TestEngineFetchesFromTheDaemon(CustomTestCase):
                     spec = build_load_spec(
                         model_config, checkpoint_id=path_checkpoint_id(), device=device
                     )
-                    source.probe(device_config=SimpleNamespace(device=device))
+                    source.discover_publication(
+                        device_config=SimpleNamespace(device=device)
+                    )
                     with mock.patch(
                         "sglang.srt.weight_cache.sources.local_daemon.vmm_snapshot_support",
                         return_value=None,

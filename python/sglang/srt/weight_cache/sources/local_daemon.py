@@ -43,7 +43,7 @@ class LocalDaemonSource(SnapshotSource):
         self.required = load_config.weight_cache_mode == "daemon"
         self._reply = None
 
-    def probe(self, *, device_config) -> bytes | None:
+    def discover_publication(self, *, device_config) -> bytes | None:
         self._reply = None
         sock = self._connect_to_daemon(device_config)
         if sock is None:
@@ -94,7 +94,6 @@ class LocalDaemonSource(SnapshotSource):
         return SnapshotLookupResult(
             manifest,
             VmmTransport(connect=lambda: self._connect_to_daemon(device_config)),
-            agreement_key=VMM_FD_BACKEND.encode(),
         )
 
     def validate_manifest(self, *, spec, manifest):

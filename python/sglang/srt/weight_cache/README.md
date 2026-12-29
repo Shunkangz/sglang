@@ -49,12 +49,13 @@ which source, if any, is also the publisher.
 Use distinct, rank-independent `backend_id` values for multiple instances of
 the same backend.
 
-1. The leader calls `get_committed_version()` on the current source. Each
-   rank calls `lookup()` for its shard at that exact version. The manifest
-   and reader transport in `SnapshotLookupResult` stay local to the rank.
-   Ranks verify the version and compare the `agreement_key` of every hit
-   before construction or transfer. Put group-wide protocol requirements in
-   the key. Device UUIDs, addresses and handles stay local.
+1. The caller sets source priority by ordering `sources`. The loader tries one
+   source at a time. Each rank calls `discover_publication()` and agrees on
+   the source's discovery key, including any group-wide protocol requirements.
+   For a snapshot, the leader calls `get_committed_version()` and each rank
+   calls `lookup()` for its shard at that version. Ranks compare the selected
+   version and report whether they found their shard. Manifests, transport
+   objects and device handles stay local.
 2. A clean miss on any rank releases all partial hits. The rejected source's
    `validate_fallback()` can veto the next source or raw checkpoint load.
    `max_pending_wait` budgets retries on `Pending` separately for each marker
@@ -366,9 +367,9 @@ requests and the legacy `torch_ipc` preference use the configured checkpoint
 loader. Daemon mode refuses these requests. Named-tensor IPC is no longer
 served.
 
-The rank-local `probe()` checks the socket and advertised version when
-the loader reaches this source. A unanimous miss advances to the next
-source or, if none remains, to the checkpoint. A local miss alone needs
+When the loader reaches the local source, `discover_publication()` checks
+the socket and advertised version on each rank. A unanimous client miss
+advances to the next source or, if none remains, to the checkpoint. A local miss alone needs
 no checkpoint scan. Conflicting publications, invalid metadata and failed
 transfers abort the load.
 
