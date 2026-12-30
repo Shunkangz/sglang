@@ -11,6 +11,7 @@ import msgspec
 from sglang.srt.live_update.cuda_graph import driver
 from sglang.srt.live_update.cuda_graph.cost import GraphCosts
 from sglang.srt.live_update.cuda_graph.planner import plan_graph_update
+from sglang.srt.live_update.cuda_graph.rank import GraphStep
 from sglang.srt.live_update.cuda_graph.spec import (
     EditKind,
     GraphAction,
@@ -320,6 +321,31 @@ class TestGraphCosts(CustomTestCase):
         veto = self.choose()
         self.assertTrue(veto.release_graphs)
         self.assertIn("0.750", veto.reasons[0])
+
+    def test_single_worker_ignores_tp_timings(self):
+        step = GraphStep()
+        costs = GraphCosts(tp_size=2)
+        for _ in range(3):
+            costs.record(self.key, apply_ms=[20, 12], recapture_ms=[10, 15])
+        entries = [SimpleNamespace(tag=tag, template=n) for tag, n in self.pool]
+        with (
+            patch("torch.distributed.is_initialized", return_value=False),
+            patch.object(step.updater, "inventory", return_value=INVENTORY),
+            patch.object(step.updater.registry, "entries", return_value=entries),
+            patch.object(driver, "node_count", side_effect=lambda n: n),
+        ):
+            gp = step.decide(plan=self.plan, swaps=[_swap()], compact=True, costs=costs)
+        self.assertEqual(gp, self.patch)
+        self.assertIsNone(costs.current)
+
+    def test_failed_inventory_clears_timing_key(self):
+        step = GraphStep()
+        with (
+            patch.object(step.updater, "inventory", side_effect=RuntimeError("stale")),
+            self.assertRaisesRegex(RuntimeError, "stale"),
+        ):
+            step.decide(plan=self.plan, swaps=[_swap()], costs=self.costs)
+        self.assertIsNone(self.costs.current)
 
     def test_tp_rejects_incomplete_or_invalid_pairs(self):
         with self.assertRaises(ValueError):
